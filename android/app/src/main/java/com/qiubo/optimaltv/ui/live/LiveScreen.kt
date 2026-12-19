@@ -263,6 +263,22 @@ internal object TvLiveLayout {
     const val TodayPageWidth = CanvasWidth - HorizontalInset
 }
 
+internal fun liveHeroAtOffset(heroes: List<MatchItem>, selectedId: String?, offset: Int = 0): MatchItem? {
+    if (heroes.isEmpty()) return null
+    val current = heroes.indexOfFirst { it.matchId == selectedId }.coerceAtLeast(0)
+    return heroes[(current + offset).mod(heroes.size)]
+}
+
+internal fun groupLiveMatches(
+    matches: List<MatchItem>,
+    today: String,
+    tomorrow: String,
+): Map<String, List<MatchItem>> {
+    // 保留今日、明日空分区，同日比赛按输入顺序追加，避免每次追加都复制整组。
+    val groups = linkedMapOf(today to mutableListOf<MatchItem>(), tomorrow to mutableListOf<MatchItem>())
+    return matches.groupByTo(groups) { it.date.ifBlank { "未知" } }
+}
+
 @Composable
 fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
     val ui by vm.ui.collectAsStateWithLifecycle()
@@ -290,23 +306,18 @@ fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
         LEAGUE_FILTERS.associate { (key, _) -> key to FocusRequester() }
     }
     val backScope = androidx.compose.runtime.rememberCoroutineScope()
-    val heroFocused = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    var heroFocused by remember { mutableStateOf(false) }
     val retryFocus = remember { FocusRequester() }
     val visibleMatches = remember(ui.matches, leagueFilter) {
         visibleLiveScheduleMatches(ui.matches, leagueFilter)
     }
     val groups = remember(visibleMatches) {
-        buildMap<String, List<MatchItem>> {
-            val zone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
-            val fmt = SimpleDateFormat("MM-dd", Locale.CHINA).apply { timeZone = zone }
-            put(fmt.format(Date()), emptyList())
-            val cal = java.util.Calendar.getInstance(zone); cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
-            put(fmt.format(cal.time), emptyList())
-            visibleMatches.forEach { m ->
-                val date = m.date.ifBlank { "未知" }
-                put(date, (get(date) ?: emptyList()) + m)
-            }
-        }
+        val zone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        val fmt = SimpleDateFormat("MM-dd", Locale.CHINA).apply { timeZone = zone }
+        val cal = java.util.Calendar.getInstance(zone)
+        val today = fmt.format(cal.time)
+        cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
+        groupLiveMatches(visibleMatches, today, fmt.format(cal.time))
     }
     val firstVisibleMatchId = groups.values.firstOrNull { it.isNotEmpty() }?.firstOrNull()?.matchId
     val firstCardFocus = firstVisibleMatchId?.let { cardReg.fr(it) }
@@ -328,12 +339,11 @@ fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
     val heroes = remember(ui.matches) { vm.heroList(ui.matches) }
     val heroesPresent = rememberUpdatedState(heroes.isNotEmpty())
     val backEnabled = remember {
-        derivedStateOf { !atTop || (heroesPresent.value && !heroFocused.get()) }
+        derivedStateOf { !atTop || (heroesPresent.value && !heroFocused) }
     }
-    val heroIdx = heroes.indexOfFirst { it.matchId == heroId }.takeIf { it >= 0 } ?: 0
     val heroBtnFocus = remember { FocusRequester() }
     LaunchedEffect(atTop, heroes.isEmpty()) {
-        HomeBackState.update(atTop && (heroes.isEmpty() || heroFocused.get()))
+        HomeBackState.update(atTop && (heroes.isEmpty() || heroFocused))
     }
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { HomeBackState.update(false) }
@@ -485,7 +495,7 @@ fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
     LiveBackHandler(backEnabled = backEnabled) {
         when {
             // 卡片等深层内容 BACK → 返回 hero；hero BACK → 双击退出。
-            heroes.isNotEmpty() && (!atTop || !heroFocused.get()) -> backScope.launch {
+            heroes.isNotEmpty() && (!atTop || !heroFocused) -> backScope.launch {
                 listState.scrollToItem(0)
                 repeat(10) {
                     if (runCatching { heroBtnFocus.requestFocus() }.isSuccess) return@launch
@@ -555,8 +565,9 @@ fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
                         .fillMaxSize(),
                 ) {
                     item(key = "hero") {
+                        // 只在首项读取选中状态，连按时从最新 ID 继续移动，不依赖上一帧的索引。
                         HomeHeroBand(
-                            hero = heroes.getOrNull(heroIdx),
+                            hero = liveHeroAtOffset(heroes, heroId),
                             heroes = heroes,
                             s = s,
                             heroBtnFocus = heroBtnFocus,
@@ -570,18 +581,14 @@ fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
                             },
                             filterFocusRequesters = filterFocusRequesters,
                             onHeroFocused = { focused ->
-                                heroFocused.set(focused)
+                                heroFocused = focused
                                 HomeBackState.update(atTop && (heroes.isEmpty() || focused))
                             },
                             listState = listState,
                             onFocusFilters = { backScope.launch { focusLeagueFilters() } },
                             onPlay = stableOnPlay,
-                            onPrev = {
-                                if (heroes.isNotEmpty()) heroId = heroes[(heroIdx - 1 + heroes.size) % heroes.size].matchId
-                            },
-                            onNext = {
-                                if (heroes.isNotEmpty()) heroId = heroes[(heroIdx + 1) % heroes.size].matchId
-                            },
+                            onPrev = { heroId = liveHeroAtOffset(heroes, heroId, -1)?.matchId },
+                            onNext = { heroId = liveHeroAtOffset(heroes, heroId, 1)?.matchId },
                         )
                     }
                     // 比赛分组结果见 LazyColumn 外的 groups（v1.19 提级 remember）

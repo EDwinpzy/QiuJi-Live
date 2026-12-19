@@ -11,6 +11,36 @@ import java.util.TimeZone
 
 class LiveMatchVisibilityTest {
     @Test
+    fun heroStepsUseLatestSelectionAndWrapInBothDirections() {
+        val heroes = listOf("a", "b", "c").map { MatchItem(it, "甲队", "乙队") }
+        var selected: String? = null
+        val sequence = listOf(1, 1, 1, -1).map { step ->
+            selected = liveHeroAtOffset(heroes, selected, step)?.matchId
+            selected
+        }
+
+        assertEquals(listOf("b", "c", "a", "c"), sequence)
+        assertEquals("c", liveHeroAtOffset(heroes.reversed(), selected)?.matchId)
+        assertEquals("a", liveHeroAtOffset(heroes, "removed")?.matchId)
+        assertNull(liveHeroAtOffset(emptyList(), selected, -1))
+    }
+
+    @Test
+    fun scheduleGroupsKeepEmptyDaysAndOriginalMatchOrder() {
+        val first = MatchItem("first", "甲队", "乙队", date = "01-03")
+        val unknown = first.copy(matchId = "unknown", date = " ")
+        val second = first.copy(matchId = "second")
+        val tomorrow = first.copy(matchId = "tomorrow", date = "01-02")
+        val groups = groupLiveMatches(listOf(first, unknown, second, tomorrow), "01-01", "01-02")
+
+        assertEquals(listOf("01-01", "01-02", "01-03", "未知"), groups.keys.toList())
+        assertTrue(groups.getValue("01-01").isEmpty())
+        assertEquals(listOf(tomorrow), groups.getValue("01-02"))
+        assertEquals(listOf(first, second), groups.getValue("01-03"))
+        assertEquals(listOf(unknown), groups.getValue("未知"))
+    }
+
+    @Test
     fun finishedMatchesAreHiddenWhileLiveAndUpcomingRemainVisible() {
         fun match(id: String, status: String) = MatchItem(
             matchId = id,

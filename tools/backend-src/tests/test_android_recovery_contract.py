@@ -23,5 +23,18 @@ class AndroidRecoveryContractTest(unittest.TestCase):
         self.assertIn("fun shutdown()", source)
         self.assertIn("consecutiveTimeouts", source)
 
+    def test_decrypt_webview_is_muted_unloaded_and_media3_recovers_its_focus_loss(self):
+        decrypt = self.read("android/app/src/main/java/com/qiubo/optimaltv/playback/StreamDecryptServer.kt")
+        self.assertIn("WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)", decrypt)
+        self.assertIn("WebViewCompat.setAudioMuted(this, true)", decrypt)
+        self.assertIn('webView.loadUrl("about:blank")', decrypt)
+        self.assertIn("fun mayHaveInterruptedAudioFocus", decrypt)
+
+        engine = self.read("android/app/src/main/java/com/qiubo/optimaltv/playback/Engines.kt")
+        self.assertIn("override fun onPlayWhenReadyChanged", engine)
+        self.assertIn("Media3AudioFocusPolicy.shouldResume", engine)
+        self.assertIn("scheduleAudioFocusResume()", engine)
+        self.assertIn("playbackIntended = false", engine)
+
 if __name__ == "__main__":
     unittest.main()

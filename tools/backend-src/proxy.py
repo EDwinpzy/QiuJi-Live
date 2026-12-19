@@ -22,8 +22,13 @@ import threading
 import contextvars
 import concurrent.futures
 import base64
+import binascii
 import http.client
-from urllib.parse import urljoin, quote, unquote, urlparse, urlsplit, parse_qs
+import sys as _sys
+from urllib.parse import (
+    urljoin, quote, unquote, urlparse, urlsplit, urlunsplit, parse_qs,
+    parse_qsl, urlencode,
+)
 import urllib.request as urlreq
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -170,6 +175,10 @@ SOURCE_MIRRORS = [
     "https://www.88zhibo.me/",
 ]
 _active_source = {"i": 0, "url": SOURCE_MIRRORS[0]}
+# Android 内嵌后端与主进程通过 loopback 协作：主进程的无头 WebView 负责执行
+# 源站播放器自带的混淆脚本，后端只负责取页、校验结果并继续做 HLS 探测。
+ANDROID_MODE = hasattr(_sys, "getandroidapilevel")
+ANDROID_DECRYPT_URL = "http://127.0.0.1:8091/decrypt"
 # APK 应用内更新清单由后台写入 CloudBase 公开桶；网页函数只负责以稳定的
 # /web/apk-update/tv.json 地址代理它，避免每次发 APK 都重新部署网页函数。
 APK_UPDATE_OBJECT_BASE = os.environ.get(
@@ -351,12 +360,114 @@ def _now_cn():
 
 _88Z_STREAM_SRCS = frozenset(("a2", "migu", "q2", "q3", "c4"))
 _88Z_VISIBLE_STREAM_SRCS = ("a2", "migu", "q3", "c4")
-_88Z_DYNAMIC_SOURCE_RE = re.compile(r"^88z_(\d{1,4})$")
+# 动态线路 ID 是内容寻址的稳定指纹（规范化链接 + 规范化线路名），与源站清单下标无关。
+# 旧客户端缓存的纯下标 ID 不再兼容：清单重排后无法证明它仍指向原线路，继续
+# 接受会把另一条线路静默绑定到旧名称和旧播放会话。
+_88Z_DYNAMIC_SOURCE_RE = re.compile(r"^88z_([0-9a-f]{16})$")
+_88Z_LEGACY_DYNAMIC_SOURCE_RE = re.compile(r"^88z_(\d{1,4})$")
+# 签名/过期类参数每次续签都会轮换，参与指纹会让同一条线路不断换 ID。
+_88Z_VOLATILE_QUERY_KEYS = frozenset((
+    "auth_key", "token", "wssecret", "wsabstime", "t", "_t", "rnd",
+    "sign", "signature", "expires", "expire", "timestamp", "ts",
+))
+
+
+def _88z_normalized_source_link(link_url):
+    """返回用于线路身份比较的规范化链接。
+
+    源站会轮换签名和过期参数，也会在 88player 包装页里把真实 HLS 地址放进
+    ``url`` 参数。线路身份必须忽略这些易变部分，否则同一条线路每次续签都会
+    变成新 ID。路径、主机和其余查询参数仍参与指纹，避免把不同线路合并。
+    """
+    value = _html.unescape(str(link_url or "").strip())
+    if not value:
+        return ""
+    wrapped = _88z_direct_hls_url(value)
+    if wrapped:
+        value = wrapped
+    parsed = urlsplit(value)
+    if not parsed.scheme or not parsed.netloc:
+        return value
+    query = [
+        (key, item)
+        for key, item in parse_qsl(parsed.query, keep_blank_values=True)
+        if key.lower() not in _88Z_VOLATILE_QUERY_KEYS
+    ]
+    query.sort(key=lambda pair: (pair[0], pair[1]))
+    return urlunsplit((
+        parsed.scheme.lower(),
+        parsed.netloc.lower(),
+        parsed.path,
+        urlencode(query, doseq=True),
+        "",
+    ))
+
+
+def _88z_source_id(item):
+    """返回与清单顺序、签名轮换无关的稳定线路 ID。"""
+    if not isinstance(item, dict):
+        return None
+    name = _88z_text(str(item.get("name") or ""))
+    link = _88z_normalized_source_link(item.get("url"))
+    if not name or not link:
+        return None
+    identity = json.dumps(
+        [name, link], ensure_ascii=False, separators=(",", ":"))
+    return "88z_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+
+def _88z_share_link_match_id(share_link):
+    """从 shareLink 的路径取比赛 ID；绝不按整串子串匹配。"""
+    value = _html.unescape(str(share_link or "").strip())
+    if not value:
+        return None
+    path = unquote(urlsplit(value).path)
+    match = re.search(r"(?:^|/)live/(\d+)(?:/|$)", path)
+    return match.group(1) if match else None
 FOOTBALL_STREAMS_WAIT_BUDGET = 3.5
 FOOTBALL_STREAMS_MAX_WAIT = 12.0
+# 解析 worker 可以并行处理直链、静态页面和 HLS 探测。Android 主进程只有 3 个
+# WebView 解密槽，因此只有真正进入 WebView 的扫描解密才受下面的 2 名额限制；
+# 第 3 个槽始终留给当前播放的单线续签/恢复（该路径不经过这道闸）。
+STREAMS_RESOLVE_MAX_WORKERS = 8
+ANDROID_STREAMS_SCAN_DECRYPT_MAX = 2
+# 110 秒是包含等锁和重读清单在内的 Android 完整请求总上限，避免无限占用设备。
+# 预算耗尽必须如实返回 complete=false / retryable=true，并保存可续跑状态。
+ANDROID_STREAMS_COMPLETE_MAX_WAIT = 110.0
+# 客户端只对上一轮未完成的线路续跑。已有在途任务会直接复用，因此 60 秒足以
+# 收尾；源站清单整体变化时仍按完整请求处理，但不会重复已完成的同链接线路。
+ANDROID_STREAMS_COMPLETE_RESUME_MAX_WAIT = 60.0
+STREAM_COMPLETE_RESUME_TTL = 30.0
 FOOTBALL_STREAMS_COALESCE_WINDOW = 0.15
 FOOTBALL_STREAMS_MAX_PENDING = 16
 _football_stream_slots = threading.BoundedSemaphore(FOOTBALL_STREAMS_MAX_PENDING)
+# 扫描来源（快速 + 完整）的 WebView 解密共享这 2 个名额。等待时间受本轮扫描
+# 预算约束，超时按「未完成」失败，绝不在响应返回后继续占着解析槽排队。
+_android_scan_decrypt_slots = threading.BoundedSemaphore(
+    ANDROID_STREAMS_SCAN_DECRYPT_MAX)
+# ThreadPoolExecutor 的工作线程不继承调用方上下文，必须在扫描任务里显式标记
+# 来源与截止时间，解密闸才能区分「后台补搜」和「前台续签」。
+_ANDROID_SCAN_DECRYPT = contextvars.ContextVar(
+    "otv_android_scan_decrypt", default=False)
+_ANDROID_SCAN_DEADLINE = contextvars.ContextVar(
+    "otv_android_scan_deadline", default=None)
+# 解密名额超时是「暂时繁忙」，不是线路失效。它必须让本轮扫描保持未完成并可补试，
+# 同时保留探测前的成功缓存；否则一次名额争用就会把可用线路误判为死亡。
+_ANDROID_SCAN_DECRYPT_BUSY = contextvars.ContextVar(
+    "otv_android_scan_decrypt_busy", default=False)
+
+
+SOURCE_OFFLINE_ERROR_CODE = "source_offline"
+
+
+class _SourceOffline(ValueError):
+    """稳定线路 ID 已不在当前成功读取的源站清单中；客户端必须换线。"""
+
+
+class _AndroidDecryptBusy(Exception):
+    """扫描没有拿到 WebView 解密名额；本轮必须按未完成处理。"""
+
+
 _88Z_SOURCE_LABELS = {
     "a2": "线路A2",
     "migu": "线路migu",
@@ -1167,6 +1278,9 @@ def fetch_url(url, referer=None, timeout=20):
 
 
 STREAM_SUCCESS_TTL = 60
+# 完整补搜重新读取源站清单后，可直接完成「同一动态 ID 仍指向同一源站链接」的
+# 近期成功线路，避免再次进入 WebView 解密。它不放宽链接匹配，也不复活失败线路。
+STREAM_COMPLETE_REUSE_TTL = 30
 
 # 单线路解析成功缓存。动态线路发现与播放续签都会复用它，避免重复探测同一上游。
 STREAM_CACHE = {}
@@ -1193,30 +1307,86 @@ STREAM_ALL_CACHE_MAX = 48
 _stream_all_cache = {}
 _stream_all_lock = threading.Lock()
 _stream_all_locks = {}
+_stream_complete_locks = {}
+# 完整扫描未在预算内结束时保存现场。续跑请求只处理尚未完成的线路，并直接
+# 接管仍在运行的 future，避免客户端第二轮把 16 条线路全部重新探测一遍。
+_stream_complete_resume = {}
 _stream_all_locks_guard = threading.Lock()
 # 源站线路清单缓存（同一场比赛的清单在一次播放会话里被反复请求：all 枚举 + 单线续签）
 _88Z_SOURCE_LINKS_TTL = 20.0
 _88z_source_links_cache = {}
 
 
-def _stream_all_match_lock(match_id):
+def _stream_match_lock(table, match_id):
     """同场解析单飞用的锁（按场次隔离；表超过上限时清掉未持有的旧锁）。"""
     with _stream_all_locks_guard:
-        lock = _stream_all_locks.get(match_id)
+        lock = table.get(match_id)
         if lock is not None:
             return lock
-        if len(_stream_all_locks) >= STREAM_ALL_CACHE_MAX:
-            for key in [k for k, v in _stream_all_locks.items() if not v.locked()]:
-                _stream_all_locks.pop(key, None)
-                if len(_stream_all_locks) < STREAM_ALL_CACHE_MAX // 2:
+        if len(table) >= STREAM_ALL_CACHE_MAX:
+            for key in [k for k, v in table.items() if not v.locked()]:
+                table.pop(key, None)
+                if len(table) < STREAM_ALL_CACHE_MAX // 2:
                     break
         lock = threading.Lock()
-        _stream_all_locks[match_id] = lock
+        table[match_id] = lock
         return lock
 
 
-def _decode_88zhibo_source_links(response_text):
-    """解开 /live/{id}/source 的前后包装 Base64 数据并返回 links 列表。"""
+def _stream_all_match_lock(match_id):
+    return _stream_match_lock(_stream_all_locks, match_id)
+
+
+def _stream_complete_match_lock(match_id):
+    """完整补搜单飞锁。它不能与快速扫描共用，否则 110 秒补搜会阻塞起播。"""
+    return _stream_match_lock(_stream_complete_locks, match_id)
+
+
+def _stream_complete_resume_state(match_id, resume):
+    """读取并消费同场续跑现场；现场过期时返回 None。"""
+    key = str(match_id)
+    with _stream_all_lock:
+        state = _stream_complete_resume.pop(key, None)
+        if not resume or not state:
+            return None
+        if not 0 <= time.monotonic() - state.get("ts", 0) <= STREAM_COMPLETE_RESUME_TTL:
+            return None
+        return state
+
+
+def _save_stream_complete_resume(match_id, links, completed, sources, futures):
+    """保存未完成扫描的已完成结果与仍在途任务，供下一请求只续查缺口。"""
+    key = str(match_id)
+    completed = set(completed)
+    with _stream_all_lock:
+        _trim_cache(_stream_complete_resume, STREAM_ALL_CACHE_MAX)
+        _stream_complete_resume[key] = {
+            "ts": time.monotonic(),
+            # 续跑沿用首轮清单快照。再次刷新会轮换签名参数，旧在途任务和
+            # 动态 ID 缓存便无法继续满足「当前链接匹配」约束。
+            "links": [dict(item) for item in links if isinstance(item, dict)],
+            "completed": completed,
+            # 只保存已经实际完成的线路。未完成线路的旧缓存不能跨请求复活。
+            "sources": [
+                dict(item) for item in sources
+                if item.get("source") in completed
+            ],
+            "futures": dict(futures),
+        }
+
+
+def _clear_stream_complete_resume(match_id):
+    with _stream_all_lock:
+        _stream_complete_resume.pop(str(match_id), None)
+
+
+def _decode_88zhibo_source_links(response_text, match_id=None):
+    """解开 /live/{id}/source 的包装数据并返回 links。
+
+    传入 ``match_id`` 时同时校验 payload 的 ``shareLink`` 确实指向该场次。
+    镜像、代理或上游一旦返回别的场次清单，调用方必须换下一个镜像，而不是
+    把另一场比赛的线路静默挂到当前比赛上。
+    """
     outer = json.loads(response_text)
     wrapped = outer.get("data") if isinstance(outer, dict) else None
     if not isinstance(wrapped, str) or len(wrapped) <= 8:
@@ -1230,6 +1400,12 @@ def _decode_88zhibo_source_links(response_text):
     links = payload.get("links") if isinstance(payload, dict) else None
     if not isinstance(links, list):
         raise ValueError("88zhibo source data 缺少 links")
+    if match_id is not None:
+        expected = str(match_id)
+        actual = _88z_share_link_match_id(
+            payload.get("shareLink") if isinstance(payload, dict) else None)
+        if not expected.isdigit() or actual != expected:
+            raise ValueError("88zhibo source 响应不属于当前比赛")
     return [item for item in links if isinstance(item, dict)]
 
 
@@ -1404,7 +1580,7 @@ def _88z_fetch_public_text(url, referer, timeout=12, max_bytes=1024 * 1024):
                 pass
 
 
-def _88z_generic_embed_hls_url(page_url, depth=0, seen=None):
+def _88z_generic_embed_hls_url(page_url, depth=0, seen=None, match_id=None):
     """静态检查其他公开播放器页及少量 iframe/script；不执行第三方 JavaScript。"""
     seen = seen if seen is not None else set()
     page_url = str(page_url or "").strip()
@@ -1415,6 +1591,28 @@ def _88z_generic_embed_hls_url(page_url, depth=0, seen=None):
     candidates = list(_88z_hls_candidates(page, final_url))
     if candidates:
         return candidates[0], final_url
+
+    # 部分外层页面只给出 Base64 播放器前缀与不透明参数。这里显式跟随这个
+    # 公开 HTTPS 页面，既不执行外层脚本，也不会把整条线路静默丢掉。
+    for nested_url in _88z_dynamic_player_urls(page):
+        try:
+            return _88z_generic_embed_hls_url(
+                nested_url, depth + 1, seen, match_id=match_id)
+        except _AndroidDecryptBusy:
+            raise
+        except Exception:
+            continue
+
+    # 加密播放器只在 Android 设备上交给现成的无头 WebView 桥执行；后端仍
+    # 校验页面与结果的协议、主机和 SSRF 约束，桥不负责放行任何地址。
+    if (ANDROID_MODE and match_id is not None and
+            re.search(r"\b(?:encryptedBase64Str|originalUrl|m3u8Url)\b", page)):
+        try:
+            return _88z_android_decrypt(page, final_url, match_id), final_url
+        except _AndroidDecryptBusy:
+            raise
+        except Exception:
+            pass
 
     class EmbeddedPageParser(HTMLParser):
         def __init__(self):
@@ -1436,7 +1634,10 @@ def _88z_generic_embed_hls_url(page_url, depth=0, seen=None):
 
     for frame_url in parser.iframes[:4]:
         try:
-            return _88z_generic_embed_hls_url(frame_url, depth + 1, seen)
+            return _88z_generic_embed_hls_url(
+                frame_url, depth + 1, seen, match_id=match_id)
+        except _AndroidDecryptBusy:
+            raise
         except Exception:
             continue
 
@@ -1458,6 +1659,81 @@ def _88z_generic_embed_hls_url(page_url, depth=0, seen=None):
     raise ValueError("播放器页面没有可静态解析的 HLS 地址")
 
 
+def _88z_dynamic_player_urls(page):
+    """返回外层页面用公开配置拼出的 HTTPS 播放器地址。"""
+    source = _html.unescape(str(page or ""))
+    prefix_match = re.search(
+        r"""playerUrlBase64\s*[:=]\s*["']([^"']+)["']""", source)
+    payload_match = re.search(
+        r"""encodedStr\s*[:=]\s*["']([^"']+)["']""", source)
+    if not prefix_match or not payload_match:
+        return []
+    try:
+        encoded = re.sub(r"\s+", "", prefix_match.group(1))
+        encoded += "=" * ((4 - len(encoded) % 4) % 4)
+        prefix = base64.b64decode(encoded, validate=True).decode("utf-8").strip()
+    except (ValueError, UnicodeError, binascii.Error):
+        return []
+    payload = payload_match.group(1).strip()
+    if (not re.fullmatch(r"https://[^\s]+[?&]id=", prefix) or
+            not payload or len(payload) > 8192 or
+            re.search(r"[\s\x00-\x1f\x7f]", payload)):
+        return []
+    nested_url = prefix + payload
+    parsed = urlsplit(nested_url)
+    if (parsed.scheme != "https" or not parsed.hostname or
+            parsed.username or parsed.password or
+            _blocked_internal_url(nested_url)):
+        return []
+    return [nested_url]
+
+
+def _88z_android_decrypt(page, page_url, match_id):
+    """通过应用主进程的无头 WebView 桥解析一个加密播放器页面。"""
+    if not ANDROID_MODE:
+        raise ValueError("Android 解密桥不可用")
+    parsed = urlsplit(str(page_url or ""))
+    if (parsed.scheme != "https" or not parsed.hostname or
+            parsed.username or parsed.password or
+            _blocked_internal_url(page_url)):
+        raise ValueError("解密页面不是受支持的公开 HTTPS 地址")
+    request = urlreq.Request(
+        ANDROID_DECRYPT_URL,
+        data=json.dumps({
+            "html": page,
+            "matchId": str(match_id),
+            "baseUrl": page_url,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    if not _ANDROID_SCAN_DECRYPT.get():
+        # 前台续签/恢复直接放行：它必须能立刻拿到剩下的那个 WebView 槽。
+        return _88z_android_decrypt_request(request)
+    deadline = _ANDROID_SCAN_DEADLINE.get()
+    wait = 30.0
+    if deadline is not None:
+        wait = max(0.0, min(wait, deadline - time.monotonic()))
+    if not _android_scan_decrypt_slots.acquire(timeout=wait):
+        raise _AndroidDecryptBusy("线路解密繁忙")
+    try:
+        return _88z_android_decrypt_request(request)
+    finally:
+        _android_scan_decrypt_slots.release()
+
+
+def _88z_android_decrypt_request(request):
+    """执行一次解密桥调用并校验返回的公开 HLS 地址。"""
+    # 三个 WebView 槽位并行，第四条加密线路可能先排队再执行 12 秒轮询。
+    with _direct_opener.open(request, timeout=30) as response:
+        payload = json.loads(response.read().decode("utf-8", errors="ignore"))
+    stream_url = payload.get("url") if isinstance(payload, dict) else None
+    if (not isinstance(stream_url, str) or
+            not stream_url.startswith(("http://", "https://")) or
+            _blocked_internal_url(stream_url)):
+        raise ValueError("Android 解密桥未返回公开 HLS 地址")
+    return stream_url
+
+
 def _88z_source_links(match_id, fresh=False):
     if not str(match_id).isdigit():
         raise ValueError("invalid_match_id")
@@ -1474,7 +1750,7 @@ def _88z_source_links(match_id, fresh=False):
         base = _source_base(SOURCE_MIRRORS[index])
         try:
             raw = fetch_url(base + "live/%s/source" % match_id, referer=base, timeout=20)
-            links = _decode_88zhibo_source_links(raw)
+            links = _decode_88zhibo_source_links(raw, match_id=key)
             _active_source["i"] = index
             _active_source["url"] = SOURCE_MIRRORS[index]
             _trim_cache(_88z_source_links_cache, STREAM_ALL_CACHE_MAX)
@@ -1489,12 +1765,17 @@ def _88z_source_links(match_id, fresh=False):
 def _88z_source_link_for_src(src, links):
     dynamic = _88Z_DYNAMIC_SOURCE_RE.fullmatch(str(src or ""))
     if dynamic:
-        index = int(dynamic.group(1))
-        if index >= len(links):
-            raise ValueError("当前比赛没有该线路")
-        item = links[index]
-        label = _88z_text(str(item.get("name") or "")) or "线路%d" % (index + 1)
-        return item, label
+        source_id = str(src)
+        for item in links:
+            if _88z_source_id(item) != source_id:
+                continue
+            label = _88z_text(str(item.get("name") or ""))
+            if not label:
+                raise ValueError("该线路缺少名称")
+            return item, label
+        # 稳定 ID 找不到时绝不回退到清单下标。清单重排后，下标可能已经指向
+        # 另一条线路；继续播放会让线路名称、ID 和实际画面彼此脱节。
+        raise _SourceOffline("该线路已下线")
     label = _88Z_SOURCE_LABELS.get(src)
     if not label:
         raise ValueError("unsupported_source")
@@ -1507,7 +1788,7 @@ def _88z_source_link_for_src(src, links):
     return source_link, label
 
 
-def _resolve_88zhibo_link(source_link, label):
+def _resolve_88zhibo_link(source_link, label, match_id=None):
     """将源站任一线路项静态解析为原生播放器可用的 HLS URL 与 Referer。"""
     link_url = source_link.get("url")
     if not isinstance(link_url, str) or not link_url.strip():
@@ -1523,11 +1804,22 @@ def _resolve_88zhibo_link(source_link, label):
         stream_url = _88z_embed_st_hls_url(link_url)
         embed_referer = link_url
     else:
-        stream_url = _88z_direct_hls_url(link_url)
+        # 源站仍可能公布 HTTP 播放页，但同一公开主机同时提供 HTTPS。只升级协议，
+        # 后续取页仍由 _88z_fetch_public_text 拒绝任何明文地址与内网目标；Referer
+        # 跟随升级后的页面，避免把明文来源页带给 CDN 校验。
+        page_url = link_url
+        if parsed.scheme == "http":
+            page_url = urlunsplit((
+                "https", parsed.netloc, parsed.path, parsed.query,
+                parsed.fragment,
+            ))
+        stream_url = _88z_direct_hls_url(page_url)
+        player_page = page_url
         if not stream_url:
-            stream_url, _player_page = _88z_generic_embed_hls_url(link_url)
+            stream_url, player_page = _88z_generic_embed_hls_url(
+                page_url, match_id=match_id)
         # m3u8.html/播放器页是 CDN 清单和分片校验 Referer 的来源页。
-        embed_referer = link_url if wrapped or stream_url != link_url else SOURCE_URL
+        embed_referer = player_page if wrapped or stream_url != page_url else SOURCE_URL
     if not stream_url:
         raise ValueError("无法从%s提取 HLS 直链" % label)
     if _blocked_internal_url(stream_url):
@@ -1536,28 +1828,63 @@ def _resolve_88zhibo_link(source_link, label):
 
 
 def _resolve_88zhibo_direct(match_id, src, source_links=None, fresh=False):
-    """解析源站源清单中的一个线路；line IDs 对应本次清单的原始下标。"""
+    """解析源站源清单中的一个线路；动态 ID 按稳定指纹查找。"""
     links = source_links if source_links is not None else _88z_source_links(match_id, fresh=fresh)
     source_link, label = _88z_source_link_for_src(src, links)
-    stream_url, referer, _label = _resolve_88zhibo_link(source_link, label)
+    stream_url, referer, _label = _resolve_88zhibo_link(
+        source_link, label, match_id=match_id)
     return stream_url, referer, label
 
 
 def resolve_88zhibo_stream(match_id, src="a2", fresh=False, source_links=None):
-    """88zhibo 单线路入口；动态 line IDs 指向本场源站清单的下标。"""
-    if src not in _88Z_STREAM_SRCS and not _88Z_DYNAMIC_SOURCE_RE.fullmatch(str(src or "")):
+    """88zhibo 单线路入口；动态 line ID 是当前清单中的稳定线路指纹。"""
+    dynamic = _88Z_DYNAMIC_SOURCE_RE.fullmatch(str(src or ""))
+    if src not in _88Z_STREAM_SRCS and not dynamic:
+        if _88Z_LEGACY_DYNAMIC_SOURCE_RE.fullmatch(str(src or "")):
+            return {"url": None, "error": "线路标识已失效，请重新选择"}, False
         return {"url": None, "error": "unsupported_source"}, False
     if not str(match_id).isdigit():
         return {"url": None, "error": "invalid_match_id"}, False
     now = time.time()
     key = "%s-%s" % (src, match_id)
-    with _stream_lock:
-        cached = STREAM_CACHE.get(key)
-        if not fresh and cached and cached["ts"] > 0 and now - cached["ts"] < STREAM_SUCCESS_TTL:
-            return cached["data"], True
+    links = source_links
+    current_link = None
+    link_checked = False
+    attempt_started = None
+    previous_cached = None
     try:
+        # 动态 ID 按规范化指纹查找。缓存仍要求当前源站链接逐字相同：签名轮换后
+        # 身份不变，但必须重新解析，才能拿到新的可用播放地址。
+        if dynamic and links is None:
+            links = _88z_source_links(str(match_id), fresh=fresh)
+        if dynamic:
+            try:
+                current_item, _label = _88z_source_link_for_src(src, links)
+            except ValueError:
+                # 当前清单已没有这条线路，旧成功不能继续命中或被完整补搜复活。
+                with _stream_lock:
+                    STREAM_CACHE.pop(key, None)
+                raise
+            current_link = current_item.get("url")
+        link_checked = True
+        attempt_started = time.monotonic()
+        with _stream_lock:
+            cached = STREAM_CACHE.get(key)
+            if (not fresh and cached and cached["ts"] > 0 and
+                    now - cached["ts"] < STREAM_SUCCESS_TTL and
+                    (not dynamic or cached.get("link") == current_link)):
+                return cached["data"], True
+            # 真实探测一旦开始，旧成功立即退出可复用集合。探测失败时不得让完整
+            # 补搜把这条线路复活；探测期间写入的更新成功则保留。
+            if (cached is not None and
+                    (not dynamic or cached.get("link") == current_link)):
+                verified_at = cached.get("verified_at")
+                if (not isinstance(verified_at, (int, float)) or
+                        verified_at <= attempt_started):
+                    previous_cached = cached
+                    STREAM_CACHE.pop(key, None)
         stream_url, embed_referer, label = _resolve_88zhibo_direct(
-            str(match_id), src, source_links=source_links, fresh=fresh,
+            str(match_id), src, source_links=links, fresh=fresh,
         )
         if not _probe_88z_hls_playable(stream_url, embed_referer):
             raise ValueError("%s清单或媒体分片当前不可用" % label)
@@ -1571,30 +1898,107 @@ def resolve_88zhibo_stream(match_id, src="a2", fresh=False, source_links=None):
         }
         with _stream_lock:
             _trim_cache(STREAM_CACHE, STREAM_CACHE_MAX)
-            STREAM_CACHE[key] = {"ts": now, "data": payload}
+            STREAM_CACHE[key] = {
+                "ts": time.time(), "data": payload, "verified_at": time.monotonic(),
+                "link": current_link,
+            }
+        return payload, False
+    except _AndroidDecryptBusy as exc:
+        # 名额争用期间没有完成真实探测：恢复探测前的成功，不把它算作线路失效。
+        # 调用方据此把本轮扫描标为未完成并可补试，而不是把线路判死。
+        _ANDROID_SCAN_DECRYPT_BUSY.set(True)
+        payload = {"url": None, "error": str(exc)[:160] or "线路解密繁忙"}
+        with _stream_lock:
+            if previous_cached is not None and key not in STREAM_CACHE:
+                STREAM_CACHE[key] = previous_cached
         return payload, False
     except Exception as exc:
         payload = {"url": None, "error": str(exc)[:160] or "88zhibo 线路解析失败"}
+        # 只有稳定 ID 在当前清单中明确缺失才是「线路已下线」。清单读取失败、
+        # 解密繁忙、网络超时和媒体探测失败仍走通用失败，不能触发客户端换线。
+        if isinstance(exc, _SourceOffline):
+            payload["error_code"] = SOURCE_OFFLINE_ERROR_CODE
+        # 本次解析已经明确失败。旧成功既不能继续被普通请求命中，也不能在后续
+        # 完整补搜里复活；动态 ID 只作废仍指向同一源站链接、且早于本次尝试的那份。
+        # 并发请求若已在本次尝试期间写入更新成功，不能被较晚返回的失败误删。
+        with _stream_lock:
+            cached = STREAM_CACHE.get(key)
+            if (cached is not None and link_checked and
+                    (not dynamic or cached.get("link") == current_link)):
+                verified_at = cached.get("verified_at")
+                if (not isinstance(verified_at, (int, float)) or
+                        attempt_started is None or verified_at <= attempt_started):
+                    STREAM_CACHE.pop(key, None)
         return payload, False
 
 
-def _resolve_88zhibo_streams_uncached(match_id, fresh=False):
+def _88z_cached_complete_source(match_id, entry):
+    """返回完整补搜可直接完成的当前线路；链接不匹配或结果不新鲜时返回 None。"""
+    with _stream_lock:
+        hit = STREAM_CACHE.get("%s-%s" % (entry["src"], match_id))
+        if not hit:
+            return None
+        if hit.get("link") != entry["item"].get("url"):
+            return None
+        verified_at = hit.get("verified_at")
+        if not isinstance(verified_at, (int, float)):
+            return None
+        if not 0 <= time.monotonic() - verified_at <= STREAM_COMPLETE_REUSE_TTL:
+            return None
+        data = hit.get("data")
+        if not isinstance(data, dict) or not data.get("url"):
+            return None
+        return dict(data, name=entry["display_name"], source=entry["src"])
+
+
+def _88z_static_source(item):
+    """源站链接无需执行页面脚本即可得到 HLS 候选时返回 True。"""
+    link_url = str(item.get("url") or "").strip() if isinstance(item, dict) else ""
+    parsed = urlsplit(_html.unescape(link_url))
+    host = (parsed.hostname or "").lower()
+    return bool(
+        re.search(r"\.m3u8$", parsed.path, re.I)
+        or host == "embed.st"
+        or host == "88player.top"
+        or host.endswith(".88player.top")
+    )
+
+
+def _resolve_88zhibo_streams_uncached(
+        match_id, fresh=False, complete=False, deadline=None, resume=False):
     """按源站本场清单枚举线路，只返回 HLS 解析并通过上游探测的线路。"""
+    started = time.monotonic()
     if not str(match_id).isdigit():
         return {"url": None, "sources": [], "error": "invalid_match_id"}, False
-    try:
-        links = _88z_source_links(str(match_id))
-    except Exception as exc:
-        # retryable=True：清单读取失败是上游/网络抖动（限流、超时），调用方可以复用
-        # 上一次成功清单（见 resolve_88zhibo_streams 的 stale 回退），而不是直接空手。
-        return {
-            "url": None, "sources": [],
-            "error": str(exc)[:160] or "88zhibo 线路列表读取失败",
-            "retryable": True,
-        }, False
+    resume_state = (
+        _stream_complete_resume_state(str(match_id), resume)
+        if complete and ANDROID_MODE else None
+    )
+    if resume_state is not None:
+        links = [dict(item) for item in resume_state["links"]]
+        resumed_completed = set(resume_state["completed"])
+        resumed_sources = [dict(item) for item in resume_state["sources"]]
+        resumed_futures = dict(resume_state["futures"])
+    else:
+        try:
+            # A complete scan is the explicit request to discover routes added since
+            # the quick scan. Never let the 20-second source-list cache hide them.
+            links = _88z_source_links(str(match_id), fresh=fresh or complete)
+        except Exception as exc:
+            # retryable=True：清单读取失败是上游/网络抖动（限流、超时），调用方可以复用
+            # 上一次成功清单（见 resolve_88zhibo_streams 的 stale 回退），而不是直接空手。
+            return {
+                "url": None, "sources": [],
+                "error": str(exc)[:160] or "88zhibo 线路列表读取失败",
+                "retryable": True,
+                "complete": False,
+            }, False
+        resumed_completed = set()
+        resumed_sources = []
+        resumed_futures = {}
 
-    # 保留源站原顺序，同时压掉完全重复的条目。A2/migu/Q3/C4 仍按用户先前
-    # 指定的顺序优先，其余每场比赛实际返回的线路紧随其后。
+    # 保留源站原顺序，同时压掉稳定身份相同的条目。签名轮换后的重复线路、
+    # 清单换序都不会改变 ID；A2/migu/Q3/C4 仍按用户先前的顺序优先。
     entries = []
     seen = set()
     for index, item in enumerate(links):
@@ -1602,10 +2006,11 @@ def _resolve_88zhibo_streams_uncached(match_id, fresh=False):
         raw_url = item.get("url") if isinstance(item, dict) else ""
         name = _88z_text(str(raw_name or ""))
         url = str(raw_url or "").strip()
-        if not name or not url or (name, url) in seen:
+        source_id = _88z_source_id(item)
+        if not name or not url or not source_id or source_id in seen:
             continue
-        seen.add((name, url))
-        entries.append({"src": "88z_%d" % index, "index": index, "name": name, "item": item})
+        seen.add(source_id)
+        entries.append({"src": source_id, "index": index, "name": name, "item": item})
 
     preferred_order = {"线路A2": 0, "线路migu": 1, "线路Q3": 2, "线路C4": 3}
     entries.sort(key=lambda item: (preferred_order.get(item["name"], 4), item["index"]))
@@ -1617,38 +2022,71 @@ def _resolve_88zhibo_streams_uncached(match_id, fresh=False):
         else:
             item["display_name"] = item["name"]
 
-    slots = _football_stream_slots
-    accepted = []
-    for item in entries:
-        if not slots.acquire(blocking=False):
-            break
-        accepted.append(item)
+    result_entries = list(entries)
+    if complete and ANDROID_MODE:
+        # WebView 解密只有 2 个名额。把可静态解析的线路排在前面，避免前几个
+        # 加密任务堵住全部 worker，导致后面的直链线路迟迟没有机会探测。
+        # 返回顺序仍使用 result_entries，不受调度顺序影响。
+        entries.sort(key=lambda item: (
+            0 if _88z_static_source(item["item"]) else 1,
+            preferred_order.get(item["name"], 4),
+            item["index"],
+        ))
 
-    if entries and not accepted:
-        return {
-            "url": None, "sources": [],
-            "error": "线路解析繁忙，请稍后重试", "retryable": True,
-        }, False
+    slots = _football_stream_slots
+    max_workers = min(STREAMS_RESOLVE_MAX_WORKERS, len(entries))
 
     pool = concurrent.futures.ThreadPoolExecutor(
-        max_workers=min(8, max(1, len(accepted))),
+        max_workers=max(1, max_workers),
         thread_name_prefix="football-stream",
     )
     futures = {}
-    for item in accepted:
+    resumed_items = {}
+    resumed_source_ids = set()
+    finished_resumed = set()
+    for future, item in resumed_futures.items():
+        if future.cancelled():
+            continue
+        futures[future] = item
+        if future.done():
+            finished_resumed.add(future)
+        else:
+            resumed_items[future] = item
+            resumed_source_ids.add(item["src"])
+    accepted = []
+    next_entry = 0
+    available = list(resumed_sources)
+    cached_entries = []
+    processed = set()
+    completed_sources = set(resumed_completed)
+    unresolved = set()
+    busy_sources = set()
+    submit_failed = False
+
+    def resolve_item(item):
+        scan_token = _ANDROID_SCAN_DECRYPT.set(True)
+        deadline_token = _ANDROID_SCAN_DEADLINE.set(deadline)
+        busy_token = _ANDROID_SCAN_DECRYPT_BUSY.set(False)
         try:
-            future = pool.submit(
-                resolve_88zhibo_stream,
-                str(match_id), item["src"], fresh, links,
-            )
+            payload, cached = resolve_88zhibo_stream(
+                str(match_id), item["src"], fresh, links)
+            return payload, cached, _ANDROID_SCAN_DECRYPT_BUSY.get()
+        finally:
+            _ANDROID_SCAN_DECRYPT_BUSY.reset(busy_token)
+            _ANDROID_SCAN_DECRYPT.reset(scan_token)
+            _ANDROID_SCAN_DEADLINE.reset(deadline_token)
+            slots.release()
+
+    def submit(item):
+        try:
+            future = pool.submit(resolve_item, item)
         except Exception:
             slots.release()
-            continue
-        future.add_done_callback(lambda _done, semaphore=slots: semaphore.release())
+            return None
+        future.add_done_callback(
+            lambda done: slots.release() if done.cancelled() else None)
         futures[future] = item
-
-    available = []
-    processed = set()
+        return future
 
     def collect(completed):
         for future in completed:
@@ -1656,79 +2094,178 @@ def _resolve_88zhibo_streams_uncached(match_id, fresh=False):
                 continue
             processed.add(future)
             item = futures[future]
+            resumed_source_ids.discard(item["src"])
+            if future.cancelled():
+                continue
             try:
-                payload, _cached = future.result()
+                payload, _cached, busy = future.result()
             except Exception:
+                completed_sources.add(item["src"])
                 continue
             if not payload.get("url"):
+                if busy:
+                    busy_sources.add(item["src"])
+                else:
+                    busy_sources.discard(item["src"])
+                    completed_sources.add(item["src"])
                 continue
+            busy_sources.discard(item["src"])
+            completed_sources.add(item["src"])
             payload = dict(payload)
             payload["name"] = item["display_name"]
             payload["source"] = item["src"]
             available.append(payload)
 
-    unresolved = set()
-    try:
-        first_deadline = time.monotonic() + FOOTBALL_STREAMS_WAIT_BUDGET
-        done, unresolved = concurrent.futures.wait(
-            futures,
-            timeout=max(0.0, first_deadline - time.monotonic()),
-            return_when=concurrent.futures.ALL_COMPLETED,
-        )
-        collect(done)
+    def refill():
+        nonlocal next_entry, submit_failed
+        while next_entry < len(entries):
+            item = entries[next_entry]
+            if item["src"] in completed_sources:
+                next_entry += 1
+                continue
+            if item["src"] in resumed_source_ids:
+                # 上一轮仍在运行的任务已经持有解析名额，不能重复提交。
+                next_entry += 1
+                continue
+            if complete and ANDROID_MODE:
+                # 当前清单里的同一动态 ID 仍指向同一源站链接时，近期成功可以直接
+                # 完成该线路，不占 worker/WebView。返回前会再次校验，探测失败后
+                # 已作废的缓存不会复活。
+                cached = _88z_cached_complete_source(str(match_id), item)
+                if cached is not None:
+                    next_entry += 1
+                    accepted.append(item)
+                    completed_sources.add(item["src"])
+                    cached_entries.append(item)
+                    continue
+            if time.monotonic() >= deadline:
+                break
+            if not slots.acquire(blocking=False):
+                break
+            next_entry += 1
+            accepted.append(item)
+            future = submit(item)
+            if future is not None:
+                unresolved.add(future)
+            else:
+                submit_failed = True
+                break
 
-        # A successful route is enough to start playback; do not wait for weak
-        # alternatives. If none succeeded in the quick window, keep listening
-        # briefly so a slower but usable route is not reported as unavailable.
-        if not available and unresolved:
-            final_deadline = time.monotonic() + max(
-                0.0,
-                FOOTBALL_STREAMS_MAX_WAIT - FOOTBALL_STREAMS_WAIT_BUDGET,
+    max_wait = FOOTBALL_STREAMS_MAX_WAIT
+    if complete and ANDROID_MODE:
+        max_wait = (
+            ANDROID_STREAMS_COMPLETE_RESUME_MAX_WAIT if resume_state is not None
+            else ANDROID_STREAMS_COMPLETE_MAX_WAIT
+        )
+    scan_deadline = started + max_wait
+    if deadline is not None:
+        scan_deadline = min(scan_deadline, deadline)
+    deadline = scan_deadline
+    quick_end = min(deadline, time.monotonic() + FOOTBALL_STREAMS_WAIT_BUDGET)
+    unresolved.update(resumed_items)
+    if finished_resumed:
+        collect(finished_resumed)
+    refill()
+    if entries and not accepted and not available and not resumed_items:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "url": None, "sources": [],
+            "error": "线路解析繁忙，请稍后重试", "retryable": True,
+            "complete": False,
+        }, False
+    try:
+        # A complete scan uses the entire budget. Foreground playback waits for
+        # the quick window or, with no result, the first playable route plus a
+        # short grace period for other routes which finish at the same time.
+        while unresolved:
+            until = deadline if complete or not available else quick_end
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                break
+            done, unresolved = concurrent.futures.wait(
+                unresolved, timeout=remaining,
+                return_when=concurrent.futures.FIRST_COMPLETED,
             )
-            while unresolved:
-                remaining = final_deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                completed, unresolved = concurrent.futures.wait(
-                    unresolved,
-                    timeout=remaining,
-                    return_when=concurrent.futures.FIRST_COMPLETED,
-                )
-                if not completed:
-                    break
-                collect(completed)
-                if available and unresolved:
-                    remaining = final_deadline - time.monotonic()
-                    if remaining > 0:
-                        extra, unresolved = concurrent.futures.wait(
-                            unresolved,
-                            timeout=min(FOOTBALL_STREAMS_COALESCE_WINDOW, remaining),
-                            return_when=concurrent.futures.ALL_COMPLETED,
-                        )
-                        collect(extra)
-                    break
+            if not done:
+                break
+            first = not available
+            collect(done)
+            if first and available and time.monotonic() >= quick_end:
+                quick_end = min(deadline, time.monotonic() + FOOTBALL_STREAMS_COALESCE_WINDOW)
+            refill()
     finally:
         for future in futures:
-            if not future.done():
+            if future not in resumed_items and not future.done():
                 future.cancel()
         # Active requests finish independently; the shared semaphore caps all
         # per-request work, and shutdown cancels queued tasks instead of waiting
         # for the slowest upstream route before answering the player.
         pool.shutdown(wait=False, cancel_futures=True)
 
+    # 截止时间刚到时可能已有任务完成。立即回收结果，避免续跑时再次探测。
+    late_done = {
+        future for future in unresolved
+        if future.done() and not future.cancelled()
+    }
+    if late_done:
+        collect(late_done)
+        unresolved.difference_update(late_done)
+
+    cached_missing = False
+    for entry in cached_entries:
+        cached = _88z_cached_complete_source(str(match_id), entry)
+        if cached is None:
+            cached_missing = True
+        else:
+            available.append(cached)
+    if complete:
+        # Include late successes from the preceding quick scan only for routes
+        # this scan did not finish. A fresh failed probe must not revive a dead
+        # route, and dynamic IDs must still match the current source-page link.
+        for entry in entries:
+            if entry["src"] not in completed_sources:
+                cached = _88z_cached_complete_source(str(match_id), entry)
+                if cached is not None:
+                    available.append(cached)
+
     # Future completion order depends on CDN latency. Restore deterministic order.
-    order = {item["src"]: position for position, item in enumerate(entries)}
+    order = {item["src"]: position for position, item in enumerate(result_entries)}
     available.sort(key=lambda item: order.get(item.get("source"), len(order)))
     first = available[0] if available else None
-    if not available and unresolved:
+    every_entry_finished = all(
+        item["src"] in completed_sources for item in entries
+    )
+    scan_complete = (
+        complete and not submit_failed and not unresolved and
+        every_entry_finished and not cached_missing and not busy_sources
+    )
+    incomplete = (
+        submit_failed or bool(unresolved) or not every_entry_finished or
+        cached_missing or bool(busy_sources)
+    )
+    if complete and incomplete:
+        error = "线路补搜未完成，请稍后重试"
+        retryable = True
+    elif not available and unresolved:
         error = "线路解析超时，请稍后重试"
         retryable = True
-    elif not available and len(accepted) < len(entries):
+    elif not available and (len(accepted) < len(entries) or busy_sources):
         error = "线路解析繁忙，已尝试部分线路，请稍后重试"
         retryable = True
     else:
         error = None if available else "当前没有可播放的线路"
         retryable = False
+    if complete and ANDROID_MODE:
+        if incomplete:
+            resumable_futures = {
+                future: item
+                for future, item in futures.items()
+                if future not in processed and not future.cancelled()
+            }
+            _save_stream_complete_resume(
+                str(match_id), links, completed_sources, available, resumable_futures)
+        else:
+            _clear_stream_complete_resume(str(match_id))
     return {
         "url": first.get("url") if first else None,
         "player": "m3u8" if first else None,
@@ -1738,48 +2275,75 @@ def _resolve_88zhibo_streams_uncached(match_id, fresh=False):
         "sources": available,
         "error": error,
         "retryable": retryable,
+        "complete": scan_complete,
     }, False
 
 
-def resolve_88zhibo_streams(match_id, fresh=False):
+def resolve_88zhibo_streams(match_id, fresh=False, complete=False, resume=False):
     """src=all 入口：短缓存 + 同场单飞 + 失败回退上一次成功清单。
 
     见 STREAM_ALL_TTL 头注释。返回 (payload, cached)；cached=True 表示本次没有重新
     探测上游（20s 内复用或 stale 回退）。stale 回退的 payload 带 "stale": True，
     客户端可据此提示「正在更新信号源」，也可以完全忽略（字段向后兼容）。"""
     key = str(match_id)
+    if complete:
+        fresh = True
+    if resume and not complete:
+        resume = False
+    # Android 完整请求的总预算从进入接口开始计算，包含等锁与重读源站清单。
+    request_deadline = (
+        time.monotonic() + (
+            ANDROID_STREAMS_COMPLETE_RESUME_MAX_WAIT if resume
+            else ANDROID_STREAMS_COMPLETE_MAX_WAIT
+        )
+        if complete and ANDROID_MODE else None)
     if not fresh:
         with _stream_all_lock:
             hit = _stream_all_cache.get(key)
             if hit and time.time() - hit["ts"] < STREAM_ALL_TTL:
                 return hit["data"], True
-    lock = _stream_all_match_lock(key)
+    lock = (_stream_complete_match_lock(key) if complete
+            else _stream_all_match_lock(key))
     # acquire 必须带超时：上一轮请求即使已给客户端返回（3.5s 快窗口），
     # 其后台残余线程仍在逐线路探活（read 最长 15s/线路，全场最坏约 45s）并持有本锁。
     # 无限 acquire 会让用户的重试请求挂在 HTTP 线程上（真机表现=点播放永远转圈）。
     # 45s 覆盖后台残余的最坏收尾时长；仍未拿到就如实报忙，客户端按 retryable 自愈。
-    if not lock.acquire(timeout=45.0):
+    lock_wait = 45.0
+    if request_deadline is not None:
+        lock_wait = min(lock_wait, max(0.0, request_deadline - time.monotonic()))
+    if not lock.acquire(timeout=lock_wait):
         return {
             "url": None, "sources": [],
             "error": "线路解析繁忙，请稍后重试", "retryable": True,
+            "complete": False,
         }, False
     try:
         with _stream_all_lock:
             hit = _stream_all_cache.get(key)
             ttl = STREAM_ALL_TTL if not fresh else STREAM_ALL_FRESH_COALESCE
-            if hit and time.time() - hit["ts"] < ttl:
+            if not complete and hit and time.time() - hit["ts"] < ttl:
                 return hit["data"], True
-        payload, cached = _resolve_88zhibo_streams_uncached(key, fresh)
+        if complete:
+            payload, cached = _resolve_88zhibo_streams_uncached(
+                key, fresh, complete=True, deadline=request_deadline, resume=resume)
+        else:
+            payload, cached = _resolve_88zhibo_streams_uncached(key, fresh)
         now = time.time()
         with _stream_all_lock:
             if payload.get("sources"):
-                _trim_cache(_stream_all_cache, STREAM_ALL_CACHE_MAX)
-                _stream_all_cache[key] = {"ts": now, "data": payload}
+                # A quick scan is cacheable by design. A complete scan is cached
+                # only after every current source entry was actually processed.
+                if not complete or payload.get("complete"):
+                    _trim_cache(_stream_all_cache, STREAM_ALL_CACHE_MAX)
+                    _stream_all_cache[key] = {"ts": now, "data": payload}
                 return payload, cached
             # 只有「上游抖动型」失败才复用旧清单；「所有线路都没流」是真实无信号，
-            # 继续如实返回空（否则会把已结束的比赛伪装成可播）。
+            # 继续如实返回空（否则会把已结束的比赛伪装成可播）。完整补搜不做旧清单
+            # 回退：它必须如实报告 complete=false / retryable=true，客户端才会补试，
+            # 否则一次超时会被旧清单伪装成「已经补全」。
             hit = _stream_all_cache.get(key)
-            if payload.get("retryable") and hit and now - hit["ts"] < STREAM_ALL_STALE_TTL:
+            if (not complete and payload.get("retryable") and hit
+                    and now - hit["ts"] < STREAM_ALL_STALE_TTL):
                 stale = dict(hit["data"])
                 stale["stale"] = True
                 stale["cachedAt"] = int(hit["ts"])
@@ -3862,7 +4426,11 @@ class Handler(SimpleHTTPRequestHandler):
             qs = parse_qs(parsed.query)
             source = (qs.get("src") or ["a2"])[0]
             fresh = (qs.get("fresh") or ["0"])[0].lower() in ("1", "true", "yes")
-            if source == "all":
+            if source == "all" and qs.get("complete") == ["1"]:
+                resume = (qs.get("resume") or ["0"])[0].lower() in ("1", "true", "yes")
+                data, cached = resolve_88zhibo_streams(
+                    match.group(1), fresh=True, complete=True, resume=resume)
+            elif source == "all":
                 data, cached = resolve_88zhibo_streams(match.group(1), fresh=fresh)
             else:
                 data, cached = resolve_88zhibo_stream(match.group(1), source, fresh=fresh)

@@ -232,12 +232,13 @@ internal fun HomeHeroBand(
         )
 
         hero?.let { current ->
-            key(current.matchId) {
-                Column(
-                    Modifier
-                        .padding(start = HomeHeroInset.sx(s), top = 62f.sx(s))
-                        .width(760f.sx(s)),
-                ) {
+            Column(
+                Modifier
+                    .padding(start = HomeHeroInset.sx(s), top = 62f.sx(s))
+                    .width(760f.sx(s)),
+            ) {
+                // 切换比赛只替换内容，保留“立即观看”的遥控焦点节点。
+                key(current.matchId) {
                     Column(
                         Modifier.clearAndSetSemantics {
                             contentDescription = heroAccessibilityText(current)
@@ -264,20 +265,20 @@ internal fun HomeHeroBand(
                             modifier = Modifier.padding(top = 34f.sx(s)),
                         )
                     }
-                    HomeWatchButton(
-                        s = s,
-                        heroBtnFocus = heroBtnFocus,
-                        heroesCount = heroes.size,
-                        onFocusFilters = onFocusFilters,
-                        onHeroFocused = onHeroFocused,
-                        onPlay = { onPlay(current) },
-                        onPrev = onPrev,
-                        onNext = onNext,
-                        backScope = backScope,
-                        listState = listState,
-                        modifier = Modifier.padding(top = 42f.sx(s)),
-                    )
                 }
+                HomeWatchButton(
+                    s = s,
+                    heroBtnFocus = heroBtnFocus,
+                    heroesCount = heroes.size,
+                    onFocusFilters = onFocusFilters,
+                    onHeroFocused = onHeroFocused,
+                    onPlay = { onPlay(current) },
+                    onPrev = onPrev,
+                    onNext = onNext,
+                    backScope = backScope,
+                    listState = listState,
+                    modifier = Modifier.padding(top = 42f.sx(s)),
+                )
             }
         }
 
@@ -386,7 +387,9 @@ private fun HomeWatchButton(
                     onHeroFocused(it)
                     if (it) {
                         ReturnFocus.mark("live", "hero")
-                        backScope.launch { listState.animateScrollToItem(0) }
+                        if (listState.canScrollBackward) {
+                            backScope.launch { listState.animateScrollToItem(0) }
+                        }
                     }
                 },
                 contentDescription = "立即观看",

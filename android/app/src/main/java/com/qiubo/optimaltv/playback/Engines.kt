@@ -132,6 +132,10 @@ class Media3Engine(context: Context) : MediaEngine {
     /** 直播窗口长度提示（0 = 未知）：见 MediaEngine.setLiveWindowHintMs */
     @Volatile private var liveWindowHintMs = 0L
     private var liveSegmentHintMs = 0L
+    /** 当前会话是否应持续播放。显式 pause()/release() 会清除，音频焦点丢失不会。 */
+    private var playbackIntended = false
+    private var audioFocusResumeJob: Job? = null
+    private var lastAudioFocusResumeAtMs = 0L
 
     override fun setLiveWindowHintMs(windowMs: Long, segmentMs: Long) {
         val oldWindowMs = liveWindowHintMs
@@ -158,6 +162,10 @@ class Media3Engine(context: Context) : MediaEngine {
      * view observing a dead player and can race its next measure/draw callbacks.
      */
     private fun releasePlayerInstance() {
+        audioFocusResumeJob?.cancel()
+        audioFocusResumeJob = null
+        playbackIntended = false
+        lastAudioFocusResumeAtMs = 0L
         val oldPlayer = player ?: return
         player = null
         runCatching { oldPlayer.removeListener(listener) }
@@ -249,6 +257,18 @@ class Media3Engine(context: Context) : MediaEngine {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _ui.value = _ui.value.copy(isPlaying = isPlaying)
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (Media3AudioFocusPolicy.shouldResume(
+                    playbackIntended = playbackIntended,
+                    playWhenReady = playWhenReady,
+                    reason = reason,
+                    decryptMayHaveInterrupted = StreamDecryptServer.mayHaveInterruptedAudioFocus(),
+                )
+            ) {
+                scheduleAudioFocusResume()
+            }
         }
 
         override fun onPlaybackParametersChanged(params: PlaybackParameters) {
@@ -497,7 +517,7 @@ class Media3Engine(context: Context) : MediaEngine {
      * 直播目标偏移（2026-10-25 延迟门槛）：
      * - 目标固定为 4s；HLS 只可从已完成分片/独立 part 起播，窗口位置会向前取整。
      * - 最大允许偏移 5s，对应产品验收的“相对原信号额外延迟最多 5 秒”。
-     * - 小窗口按窗口深度收缩；未知窗口目标 3s。
+     * - 小窗口按窗口深度收缩；未知窗口也预留 4s，覆盖常见的完整分片。
      *   这是播放器目标值，不是实测额外延迟；必须与原始信号同期对照。
      */
     private fun liveConfigurationFor(): MediaItem.LiveConfiguration {
@@ -519,6 +539,9 @@ class Media3Engine(context: Context) : MediaEngine {
 
     override fun prepare(request: PrepareRequest) {
         val p = ensurePlayer()
+        audioFocusResumeJob?.cancel()
+        audioFocusResumeJob = null
+        playbackIntended = true
         _ui.value = _ui.value.copy(
             state = EnginePlayState.BUFFERING,
             positionMs = 0L,
@@ -535,6 +558,9 @@ class Media3Engine(context: Context) : MediaEngine {
 
     override fun swapSource(url: String, autoplay: Boolean) {
         val p = ensurePlayer()
+        audioFocusResumeJob?.cancel()
+        audioFocusResumeJob = null
+        playbackIntended = autoplay
         com.qiubo.optimaltv.OtvLog.i("engine 热切换源（不重建播放器, autoplay=$autoplay）: ${url.take(110)}")
         _ui.value = _ui.value.copy(state = EnginePlayState.BUFFERING, errorMsg = null, firstFrameRendered = false)
         p.setMediaItem(mediaItemFor(url))
@@ -557,6 +583,9 @@ class Media3Engine(context: Context) : MediaEngine {
 
     override fun play() {
         val p = player ?: return
+        playbackIntended = true
+        audioFocusResumeJob?.cancel()
+        audioFocusResumeJob = null
         p.play()
         // 乐观镜像：play()/pause() 同步改 playWhenReady，但 onIsPlayingChanged 事件要
         // 下一拍才到——快速连按时 UI 读镜像拿到旧值会连按同向（播放/暂停按钮与实际
@@ -566,6 +595,9 @@ class Media3Engine(context: Context) : MediaEngine {
 
     override fun pause() {
         val p = player ?: return
+        playbackIntended = false
+        audioFocusResumeJob?.cancel()
+        audioFocusResumeJob = null
         p.pause()
         _ui.value = _ui.value.copy(isPlaying = false)
     }
@@ -577,6 +609,35 @@ class Media3Engine(context: Context) : MediaEngine {
     override fun release() {
         scope.cancel()
         releasePlayerInstance()
+    }
+
+    /**
+     * Wait until the decrypt page has released focus, then request it again. Retrying while the
+     * WebView still owns focus only creates a focus fight and repeated playWhenReady=false events.
+     */
+    private fun scheduleAudioFocusResume() {
+        val expectedPlayer = player ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastAudioFocusResumeAtMs < Media3AudioFocusPolicy.RESUME_POLL_MS) return
+        lastAudioFocusResumeAtMs = now
+        audioFocusResumeJob?.cancel()
+        audioFocusResumeJob = scope.launch {
+            var waitedMs = 0L
+            while (isActive && waitedMs < Media3AudioFocusPolicy.MAX_RESUME_WAIT_MS) {
+                delay(Media3AudioFocusPolicy.RESUME_POLL_MS)
+                waitedMs += Media3AudioFocusPolicy.RESUME_POLL_MS
+                val current = player
+                if (current !== expectedPlayer || !playbackIntended || current.playWhenReady) return@launch
+                if (StreamDecryptServer.mayHaveInterruptedAudioFocus()) continue
+                com.qiubo.optimaltv.OtvLog.w(
+                    "engine 解密页音频焦点已释放 → 重新请求焦点并恢复播放（等待 ${waitedMs}ms）",
+                )
+                current.play()
+                _ui.value = _ui.value.copy(isPlaying = true)
+                return@launch
+            }
+            com.qiubo.optimaltv.OtvLog.w("engine 解密页音频焦点等待超时，保持暂停等待后续恢复")
+        }
     }
 }
 

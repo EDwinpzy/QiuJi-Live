@@ -149,8 +149,8 @@ fun PlayerScreen(nav: NavController, matchIdArg: String) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var tick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(ui.srcPickerVisible, ui.fatalMsg, tick) {
-        if (ui.srcPickerVisible && ui.fatalMsg == null) {
+    LaunchedEffect(ui.srcPickerVisible, ui.fatalMsg, ui.scanningSources, tick) {
+        if (ui.srcPickerVisible && ui.fatalMsg == null && !ui.scanningSources) {
             kotlinx.coroutines.delay(5_000)
             vm.hideSrcPicker()
         }
@@ -248,10 +248,10 @@ private fun LiveSourcePicker(
     rootFocus: FocusRequester,
 ) {
     val ps = rememberUiScale()
-    // 呼出时焦点落「当前源」chip（重试可能重建线路表，按 lines 重建句柄）
-    val chipFocus = remember(ui.lines) { List(ui.lines.size) { FocusRequester() } }
-    val retryFocus = remember(ui.lines) { FocusRequester() }
-    LaunchedEffect(ui.srcPickerVisible, ui.activeLine, ui.lines, ui.sourceResolving) {
+    // Appending background results must not move focus back to the playing line.
+    val activeFocus = remember { FocusRequester() }
+    val retryFocus = remember { FocusRequester() }
+    LaunchedEffect(ui.srcPickerVisible, ui.activeLine, ui.lines.isEmpty(), ui.sourceResolving) {
         if (!ui.srcPickerVisible) return@LaunchedEffect
         if (ui.lines.isEmpty()) {
             if (ui.sourceResolving) {
@@ -266,7 +266,7 @@ private fun LiveSourcePicker(
             return@LaunchedEffect
         }
         repeat(20) {
-            val fr = chipFocus.getOrNull(ui.activeLine) ?: return@LaunchedEffect
+            val fr = activeFocus
             try { fr.requestFocus(); return@LaunchedEffect } catch (_: IllegalStateException) {
                 kotlinx.coroutines.delay(50)
             }
@@ -286,7 +286,7 @@ private fun LiveSourcePicker(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            "信号源",
+            if (ui.scanningSources) "信号源 · 正在补搜…" else "信号源",
             color = OtvColors.TextSecondary, fontSize = 20f.sxs(ps),
             modifier = Modifier.padding(bottom = 12f.sx(ps)),
         )
@@ -318,14 +318,17 @@ private fun LiveSourcePicker(
                 }
             }
         } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(14f.sx(ps))) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4f.sx(ps)),
+                horizontalArrangement = Arrangement.spacedBy(14f.sx(ps)),
+            ) {
                 ui.lines.forEachIndexed { idx, line ->
                     val active = idx == ui.activeLine
                     var chipFocused by remember { mutableStateOf(false) }
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .then(if (active) Modifier.focusRequester(chipFocus[idx]) else Modifier)
+                            .then(if (active) Modifier.focusRequester(activeFocus) else Modifier)
                             .dpadFocusable(
                                 scaleFocused = 1.05f,
                                 // 规范选源条：选中 = brand 底白字，未选 = surface 底次级字；

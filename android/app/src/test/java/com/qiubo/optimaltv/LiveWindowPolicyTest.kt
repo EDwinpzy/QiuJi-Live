@@ -29,7 +29,8 @@ class LiveWindowPolicyTest {
     }
 
     @Test fun unknownOrLargeWindowUsesLowLatencyTarget() {
-        assertEquals(3_000L, LiveWindowPolicy.targetOffsetMs(0L))
+        assertEquals(4_000L, LiveWindowPolicy.targetOffsetMs(0L))
+        assertEquals(5_000L, LiveWindowPolicy.maxOffsetMs(0L))
         assertEquals(4_000L, LiveWindowPolicy.targetOffsetMs(30_000L))
         assertEquals(5_000L, LiveWindowPolicy.maxOffsetMs(30_000L))
     }

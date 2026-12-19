@@ -1,14 +1,15 @@
 package com.qiubo.optimaltv.data.repo
 
 import com.qiubo.optimaltv.OtvLog
+import com.qiubo.optimaltv.BackendService
 import com.qiubo.optimaltv.data.model.LiveStreamSource
 import com.qiubo.optimaltv.data.model.MatchChannel
 import com.qiubo.optimaltv.data.model.MatchItem
 import com.qiubo.optimaltv.data.prefs.SettingsStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -26,6 +27,13 @@ class LiveRepository(
     private val okHttp: OkHttpClient,
     private val appContext: android.content.Context,
 ) {
+
+    data class LiveStreamDiscovery(
+        val sources: List<LiveStreamSource>,
+        val complete: Boolean,
+        val retryable: Boolean,
+    )
+
 
     companion object {
         /** 直播源由服务端提供对应 Referer，供中继播放清单及分片。 */
@@ -176,6 +184,23 @@ class LiveRepository(
      * 异步请求 1.5s 内既无回调也未到达服务端；换独立 Dispatcher 后立刻 200。
      * 这里给信号源请求独立 Dispatcher：它永远不排在其它接口后面。
      */
+    /** 后端就绪探测专用：短超时，端口未监听或卡住时迅速进入下一次重试。 */
+    private val backendHealthHttp by lazy {
+        okHttp.newBuilder()
+            .connectTimeout(1, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(1, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(1, java.util.concurrent.TimeUnit.SECONDS)
+            .proxy(java.net.Proxy.NO_PROXY)
+            // 健康探测是信号源请求的前置条件，不能排在赛程/图片等主队列后面。
+            .dispatcher(
+                okhttp3.Dispatcher().apply {
+                    maxRequests = 4
+                    maxRequestsPerHost = 4
+                }
+            )
+            .build()
+    }
+
     private val liveSourceHttp by lazy {
         okHttp.newBuilder()
             .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
@@ -191,12 +216,28 @@ class LiveRepository(
             .build()
     }
 
-    private suspend fun getLiveSource(base: String, path: String): JSONObject = withContext(Dispatchers.IO) {
+    /**
+     * 完整补搜在后端可能依次等待同场解析锁、重新读取源站清单，再跑满 36 秒线路扫描。
+     * 普通 45 秒预算会在结果返回前取消请求，客户端便误判为「信号源不全」。
+     */
+    private val completeSourceHttp by lazy {
+        liveSourceHttp.newBuilder()
+            .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(125, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+
+    private suspend fun getLiveSource(
+        base: String,
+        path: String,
+        complete: Boolean = false,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        waitBackendReady(base)
         val req = Request.Builder()
             .url(base.trimEnd('/') + path)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 11) QiuJi-Live/1.0")
             .build()
-        liveHttpResponse(liveSourceHttp, req).use { resp ->
+        liveHttpResponse(if (complete) completeSourceHttp else liveSourceHttp, req).use { resp ->
             require(resp.isSuccessful) { "HTTP ${resp.code} $path" }
             JSONObject(resp.body?.string().orEmpty())
         }
@@ -249,10 +290,14 @@ class LiveRepository(
      *  外置后端(非 127.0.0.1)或已连通则立即返回。 */
     private suspend fun waitBackendReady(base: String) {
         if (!base.contains("127.0.0.1") && !base.contains("localhost")) return
-        repeat(30) {
+        repeat(30) { attempt ->
+            if (attempt % 5 == 0) BackendService.ensure(appContext)
+            currentCoroutineContext().ensureActive()
             runCatching {
                 val req = Request.Builder().url("$base/api/health").build()
-                liveHttpResponse(liveSourceHttp, req).use { if (it.isSuccessful) return }
+                liveHttpResponse(backendHealthHttp, req).use { if (it.isSuccessful) return }
+            }.onFailure {
+                currentCoroutineContext().ensureActive()
             }
             kotlinx.coroutines.delay(500)
         }
@@ -417,24 +462,56 @@ class LiveRepository(
      * intentionally made when opening every football player so stale match-list channels never
      * appear in the picker. Source order and labels come directly from the backend.
      */
-    suspend fun liveStreamSources(matchId: String, fresh: Boolean = true): List<LiveStreamSource> =
+    suspend fun liveStreamSources(
+        matchId: String,
+        fresh: Boolean = true,
+        complete: Boolean = false,
+    ): List<LiveStreamSource> = liveStreamDiscovery(matchId, fresh, complete).sources
+
+    /** Same discovery request as [liveStreamSources], retaining server completion semantics. */
+    suspend fun liveStreamDiscovery(
+        matchId: String,
+        fresh: Boolean = true,
+        complete: Boolean = false,
+    ): LiveStreamDiscovery =
         withContext(Dispatchers.IO) {
-            val selectionJob = currentCoroutineContext()[Job]
             val startedAt = System.currentTimeMillis()
             runCatching {
-                selectionJob?.let { if (!it.isActive) throw CancellationException("stream request cancelled") }
+                currentCoroutineContext().ensureActive()
                 val base = baseUrl()
-                val o = getLiveSource(base, LiveStreamRequestPath.build(matchId, "all", fresh))
-                selectionJob?.let { if (!it.isActive) throw CancellationException("stream request cancelled") }
-                LiveStreamPayloadParser.available(o).map { payload ->
+                val discovery = LiveSourcePolicy.discover(
+                    fetch = { resume ->
+                        val path = buildString {
+                            append(LiveStreamRequestPath.build(matchId, "all", fresh))
+                            if (complete) append("&complete=1")
+                            if (complete && resume) append("&resume=1")
+                        }
+                        val o = getLiveSource(base, path, complete = complete)
+                        currentCoroutineContext().ensureActive()
+                        LiveSourcePolicy.Discovery(
+                            LiveStreamPayloadParser.available(o),
+                            o.optBoolean("retryable"),
+                            o.optBoolean("complete"),
+                        )
+                    },
+                    retryTimeoutMs = if (complete) 65_000 else 6_000,
+                    retryPartial = complete,
+                    resumeAttempts = if (complete) 2 else 0,
+                )
+                LiveStreamDiscovery(
+                    sources = discovery.sources.map { payload ->
                     LiveStreamSource(
                         source = payload.source,
                         name = payload.name,
                         playbackUrl = relayUrl(base, payload.url, payload.referer),
                         referer = payload.referer,
                     )
-                }
+                    },
+                    complete = discovery.complete,
+                    retryable = discovery.retryable,
+                )
             }.onFailure {
+                currentCoroutineContext().ensureActive()
                 if (it is CancellationException) throw it
                 // 带上耗时：排队超时（≈45s）与上游解析失败（几秒）的现场指标不同，
                 // 「无可用信号源」再发生时一眼能分辨是本地排队还是源站问题。
@@ -443,11 +520,12 @@ class LiveRepository(
                     "stream $matchId all 线路解析失败（${System.currentTimeMillis() - startedAt}ms）: ${it.message}",
                 )
             }
-                .getOrDefault(emptyList())
+                .getOrDefault(LiveStreamDiscovery(emptyList(), complete = false, retryable = true))
                 .also {
                     android.util.Log.i(
                         TAG,
-                        "stream $matchId all → ${it.size} 条（${System.currentTimeMillis() - startedAt}ms）",
+                        "stream $matchId all → ${it.sources.size} 条 complete=${it.complete} " +
+                            "retryable=${it.retryable}（${System.currentTimeMillis() - startedAt}ms）",
                     )
                 }
         }
@@ -460,23 +538,40 @@ class LiveRepository(
         fresh: Boolean = true,
         fallbackName: String = "",
         fallbackReferer: String = "",
-    ): LiveStreamSource? = withContext(Dispatchers.IO) {
-        if (source.isBlank()) return@withContext null
+    ): LiveStreamRefreshResult = withContext(Dispatchers.IO) {
+        if (source.isBlank()) return@withContext LiveStreamRefreshResult.TemporaryFailure
         runCatching {
             val base = baseUrl()
-            val payload = LiveStreamPayloadParser.renewed(
+            when (val refreshed = LiveStreamPayloadParser.refresh(
                 getLiveSource(base, LiveStreamRequestPath.build(matchId, source, fresh)),
                 requestedSource = source,
                 fallbackName = fallbackName,
                 fallbackReferer = fallbackReferer,
-            ) ?: return@withContext null
-            LiveStreamSource(
-                source = payload.source,
-                name = payload.name,
-                playbackUrl = relayUrl(base, payload.url, payload.referer),
-                referer = payload.referer,
-            )
-        }.onFailure { android.util.Log.w(TAG, "renew stream $source 失败: ${it.message}") }.getOrNull()
+            )) {
+                is LiveStreamRefresh.Success -> LiveStreamRefreshResult.Success(
+                    LiveStreamSource(
+                        source = refreshed.payload.source,
+                        name = refreshed.payload.name,
+                        playbackUrl = relayUrl(base, refreshed.payload.url, refreshed.payload.referer),
+                        referer = refreshed.payload.referer,
+                    ),
+                )
+                LiveStreamRefresh.SourceOffline -> LiveStreamRefreshResult.SourceOffline
+                LiveStreamRefresh.SourceMismatch -> LiveStreamRefreshResult.SourceMismatch
+                LiveStreamRefresh.TemporaryFailure -> LiveStreamRefreshResult.TemporaryFailure
+            }
+        }.onFailure {
+            currentCoroutineContext().ensureActive()
+            if (it is CancellationException) throw it
+            android.util.Log.w(TAG, "renew stream $source 失败: ${it.message}")
+        }.getOrDefault(LiveStreamRefreshResult.TemporaryFailure)
+    }
+
+    sealed interface LiveStreamRefreshResult {
+        data class Success(val source: LiveStreamSource) : LiveStreamRefreshResult
+        object SourceOffline : LiveStreamRefreshResult
+        object SourceMismatch : LiveStreamRefreshResult
+        object TemporaryFailure : LiveStreamRefreshResult
     }
 
     /** 直播续签健康检查（v1.14）：当前 relay 清单还能否拉到（HTTP 200=活）。
