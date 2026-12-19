@@ -61,7 +61,7 @@ object LiveWindowPolicy {
     fun targetOffsetMs(windowMs: Long, segmentMs: Long = 0L): Long =
         if (isSmall(windowMs)) (windowMs * 3 / 5).coerceIn(1_200L, TARGET_OFFSET_MS)
         else if (windowMs > 0L) TARGET_OFFSET_MS.coerceAtMost(windowMs - 500L).coerceAtLeast(800L)
-        else 3_000L
+        else TARGET_OFFSET_MS
 
     fun minOffsetMs(windowMs: Long, segmentMs: Long = 0L): Long =
         (targetOffsetMs(windowMs, segmentMs) - 1_500L).coerceAtLeast(500L)

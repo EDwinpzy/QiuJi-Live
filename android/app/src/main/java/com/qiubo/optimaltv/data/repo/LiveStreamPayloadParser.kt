@@ -21,9 +21,18 @@ internal data class LiveStreamPayload(
     val referer: String,
 )
 
+/** Result of resolving one known source ID again. Only [SourceOffline] permits switching away. */
+internal sealed interface LiveStreamRefresh {
+    data class Success(val payload: LiveStreamPayload) : LiveStreamRefresh
+    object SourceOffline : LiveStreamRefresh
+    object SourceMismatch : LiveStreamRefresh
+    object TemporaryFailure : LiveStreamRefresh
+}
+
 /** Parses only server-confirmed playable HLS entries; source identifiers and labels stay dynamic. */
 internal object LiveStreamPayloadParser {
     private const val DEFAULT_REFERER = "https://www.88kanqiu.cx/"
+    private const val SOURCE_OFFLINE = "source_offline"
 
     fun available(root: JSONObject): List<LiveStreamPayload> {
         val entries = root.optJSONArray("sources") ?: return emptyList()
@@ -50,19 +59,36 @@ internal object LiveStreamPayloadParser {
         fallbackReferer: String = "",
     ): LiveStreamPayload? {
         if (requestedSource.isBlank()) return null
+        val payload = refresh(root, requestedSource, fallbackName, fallbackReferer)
+        return (payload as? LiveStreamRefresh.Success)?.payload
+    }
+
+    /** Classify a renewal response without turning temporary failures into an offline route. */
+    fun refresh(
+        root: JSONObject,
+        requestedSource: String,
+        fallbackName: String = "",
+        fallbackReferer: String = "",
+    ): LiveStreamRefresh {
+        if (requestedSource.isBlank()) return LiveStreamRefresh.TemporaryFailure
         val responseSource = text(root, "source").ifBlank { requestedSource }
-        if (responseSource != requestedSource) return null
+        if (responseSource != requestedSource) return LiveStreamRefresh.SourceMismatch
+        if (text(root, "error_code") == SOURCE_OFFLINE) return LiveStreamRefresh.SourceOffline
         val player = text(root, "player")
-        if (player.isNotBlank() && !player.equals("m3u8", ignoreCase = true)) return null
+        if (player.isNotBlank() && !player.equals("m3u8", ignoreCase = true)) {
+            return LiveStreamRefresh.TemporaryFailure
+        }
         val url = text(root, "url").ifBlank { text(root, "m3u8") }
-        if (!isHttpUrl(url)) return null
-        return LiveStreamPayload(
+        if (!isHttpUrl(url)) return LiveStreamRefresh.TemporaryFailure
+        return LiveStreamRefresh.Success(
+            LiveStreamPayload(
             source = requestedSource,
             name = text(root, "name").ifBlank { fallbackName.ifBlank { requestedSource } },
             url = url,
             referer = text(root, "referer").ifBlank {
                 fallbackReferer.ifBlank { DEFAULT_REFERER }
             },
+            ),
         )
     }
 

@@ -1,7 +1,9 @@
 package com.qiubo.optimaltv
 
 import android.app.Service
+import android.content.ComponentName
 import android.content.Intent
+import android.content.ServiceConnection
 import android.os.IBinder
 import com.qiubo.optimaltv.hotupdate.HotUpdateManager
 import kotlinx.coroutines.launch
@@ -20,6 +22,8 @@ import kotlinx.coroutines.launch
  * START_NOT_STICKY：普通后台不主动销毁；用户明确退出后不允许系统自动拉起后端。
  */
 class BackendService : Service() {
+
+    private val binder = android.os.Binder()
 
     override fun onCreate() {
         super.onCreate()
@@ -42,7 +46,8 @@ class BackendService : Service() {
         return START_NOT_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    /** A real binding keeps :backend above cached processes during memory pressure. */
+    override fun onBind(intent: Intent?): IBinder = binder
 
     companion object {
         const val ACTION_REBOOT = "com.qiubo.optimaltv.backend.REBOOT"
@@ -52,12 +57,73 @@ class BackendService : Service() {
          *  回前台 flushPendingReboot 补发——旧版静默吞掉，更新已下载但 :backend 不重启，
          *  UI 却报「已生效」，实际要等下次冷启动 */
         @Volatile private var pendingReboot = false
+        @Volatile private var bound = false
+        @Volatile private var shuttingDown = false
+        private var appContext: android.content.Context? = null
+        private val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                bound = true
+                OtvLog.i("backend: 主进程已绑定 :backend")
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                // LOW_MEMORY may kill the unbound :backend process while the player keeps running.
+                // Rebind immediately so Android recreates the process and Python listener.
+                bound = false
+                OtvLog.w("backend: :backend 连接断开 → 重新绑定")
+                rebind()
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                bound = false
+                OtvLog.w("backend: :backend 绑定失效 → 重新绑定")
+                rebind()
+            }
+        }
 
         /** 主进程调：拉起（或重建）:backend 进程。前台调用，startService 合法 */
         fun ensure(ctx: android.content.Context) {
             runCatching {
-                ctx.startService(Intent(ctx, BackendService::class.java))
+                val appCtx = ctx.applicationContext
+                appContext = appCtx
+                shuttingDown = false
+                appCtx.startService(Intent(appCtx, BackendService::class.java))
+                rebind()
             }.onFailure { OtvLog.w("backend: startService 失败: ${it.message}") }
+        }
+
+        private fun rebind() {
+            val ctx = appContext ?: return
+            if (bound || shuttingDown) return
+            runCatching {
+                bound = ctx.bindService(
+                    Intent(ctx, BackendService::class.java),
+                    connection,
+                    android.content.Context.BIND_AUTO_CREATE,
+                )
+            }.onFailure {
+                bound = false
+                OtvLog.w("backend: bindService 失败: ${it.message}")
+            }
+            if (!bound) {
+                // bindService can reject while Android is still tearing down the old process.
+                // Retry from the main looper without blocking the caller.
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (!bound && !shuttingDown) rebind()
+                }, 1_000L)
+            }
+        }
+
+        /** Explicit exit must not let a binding recreate the backend after SHUTDOWN. */
+        fun unbind() {
+            val ctx = appContext
+            shuttingDown = true
+            if (ctx != null && bound) {
+                runCatching { ctx.unbindService(connection) }
+                    .onFailure { OtvLog.w("backend: unbindService 失败: ${it.message}") }
+            }
+            bound = false
+            appContext = null
         }
 
         /** 热更新生效：杀 :backend → 稍候重建（新进程读新后端目录） */

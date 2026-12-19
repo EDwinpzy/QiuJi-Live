@@ -42,6 +42,16 @@ class LiveSourceDispatcherContractTest(unittest.TestCase):
                 self.assertIn("System.currentTimeMillis()", method)
                 self.assertIn("线路解析失败", method)
 
+    def test_backend_readiness_probe_owns_a_dedicated_dispatcher(self):
+        for relative in LIVE_REPOSITORIES:
+            with self.subTest(repository=relative):
+                source = self.read(relative)
+                block = source[source.index("private val backendHealthHttp"):]
+                block = block[:block.index("private val liveSourceHttp")]
+                self.assertIn(".dispatcher(", block)
+                self.assertIn("maxRequestsPerHost", block)
+                self.assertLess(block.index(".dispatcher("), block.index(".build()"))
+
     def test_backend_keeps_the_all_source_cache_and_stale_fallback(self):
         source = self.read("tools/backend-src/proxy.py")
         for marker in (

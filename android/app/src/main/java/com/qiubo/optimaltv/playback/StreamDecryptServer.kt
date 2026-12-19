@@ -6,12 +6,15 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.webkit.WebView
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.net.URI
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -42,6 +45,8 @@ object StreamDecryptServer {
      * 其余按需懒建（并发到来才补第二个/第三个）。
      */
     private const val POOL_SIZE = 3
+    /** 解密页卸载后仍可能排队发出一次音频焦点请求，保留短暂判定窗口。 */
+    private const val DECRYPT_AUDIO_GUARD_MS = 1_500L
 
     /** 注入在播放器脚本之前：接管 document.write/writeln，把写出的内容缓冲进 window.__otv */
     private const val HOOK_JS =
@@ -50,6 +55,13 @@ object StreamDecryptServer {
             "document.write=function(s){window.__otv+=String(s);};document.writeln=function(s){window.__otv+=String(s);};})();" +
             "</script>"
 
+    /** Poll both legacy document.write output and encrypted players' resolved URL. */
+    private const val READ_JS =
+        "(function(){var w=window.__otv||'';" +
+            "try{if(typeof originalUrl==='string')w+='\\n'+originalUrl;}catch(e){}" +
+            "try{if(typeof m3u8Url==='string')w+='\\n'+m3u8Url;}catch(e){}" +
+            "return w;})()"
+
     @Volatile private var started = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = arrayOfNulls<WebView>(POOL_SIZE)
@@ -57,6 +69,9 @@ object StreamDecryptServer {
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var connPool: java.util.concurrent.ExecutorService? = null
     private val consecutiveTimeouts = java.util.concurrent.atomic.AtomicIntegerArray(POOL_SIZE)
+    private val activeDecrypts = java.util.concurrent.atomic.AtomicInteger(0)
+    private val pendingUnloads = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var lastDecryptFinishedAtMs = 0L
 
     /** 解密并发闸：池里每个 WebView 一张票；解密段持票执行（替代旧全局 synchronized） */
     private val poolSem = java.util.concurrent.Semaphore(POOL_SIZE, true)
@@ -108,6 +123,16 @@ object StreamDecryptServer {
      *  渲染进程死亡），是「切信号源没反应」的现场指标。仅主线程读。 */
     fun readySlots(): Int = runCatching { pool.count { it != null } }.getOrDefault(-1)
 
+    /**
+     * True while a player page is executing or shortly after it was unloaded. Media3 uses this
+     * narrow window to distinguish an internal decrypt-page focus interruption from a genuine
+     * request made by another app.
+     */
+    fun mayHaveInterruptedAudioFocus(nowMs: Long = android.os.SystemClock.elapsedRealtime()): Boolean =
+        activeDecrypts.get() > 0 ||
+            pendingUnloads.get() > 0 ||
+            (lastDecryptFinishedAtMs > 0L && nowMs - lastDecryptFinishedAtMs <= DECRYPT_AUDIO_GUARD_MS)
+
     /** Rebuild every WebView slot while keeping the local bridge available. */
     fun reset() {
         Log.w(TAG, "decrypt bridge reset")
@@ -156,6 +181,14 @@ object StreamDecryptServer {
         val s = slot.coerceIn(0, POOL_SIZE - 1)
         pool[s]?.let { return it }
         return WebView(context).apply {
+            // 解密只需要执行播放器页脚本并读取地址，绝不能让它播放声音。
+            // 某些播放器页会自动创建媒体元素并请求音频焦点；ExoPlayer 收到永久焦点丢失后
+            // 会把 playWhenReady 置为 false，导致直播在补搜期间无声停住。
+            runCatching {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
+                    WebViewCompat.setAudioMuted(this, true)
+                }
+            }.onFailure { Log.w(TAG, "webview mute unavailable: ${it.message}") }
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -199,43 +232,29 @@ object StreamDecryptServer {
     private fun handle(sock: Socket) {
         sock.use { s ->
             s.soTimeout = 90_000
-            val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.ISO_8859_1))
-            var contentLength = 0
-            var path = ""
-            var headerLines = 0
-            while (true) {
-                val line = reader.readLine() ?: return
-                if (line.isBlank()) break
-                if (++headerLines > 100) return   // 垃圾数据流：直接断开
-                if (line.startsWith("POST")) path = line.split(" ").getOrNull(1).orEmpty()
-                if (line.startsWith("Content-Length", true)) {
-                    contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
-                }
+            val request = try {
+                StreamDecryptHttpPolicy.read(s.getInputStream())
+            } catch (failure: IllegalArgumentException) {
+                Log.w(TAG, "decrypt request rejected: ${failure.message}")
+                respond(s, """{"url":null,"error":"bad request"}""")
+                return
             }
-            if (!path.startsWith("/decrypt")) {
+            if (!request.path.startsWith("/decrypt")) {
                 respond(s, """{"url":null,"error":"unknown path"}""")
                 return
             }
-            val body = CharArray(contentLength).let { buf ->
-                var read = 0
-                while (read < contentLength) {
-                    val n = reader.read(buf, read, contentLength - read)
-                    if (n < 0) break
-                    read += n
-                }
-                String(buf, 0, read)
-            }
-            val json = runCatching { JSONObject(body) }.getOrElse {
+            val json = runCatching { JSONObject(request.body) }.getOrElse {
                 respond(s, """{"url":null,"error":"bad json"}""")
                 return
             }
             val html = json.optString("html")
             val matchId = json.optString("matchId", "0")
+            val baseUrl = if (json.isNull("baseUrl")) "" else json.optString("baseUrl")
             if (html.isBlank()) {
                 respond(s, """{"url":null,"error":"empty html"}""")
                 return
             }
-            val url = runCatching { decryptPooled(html, matchId) }
+            val url = runCatching { decryptPooled(html, matchId, baseUrl) }
                 .onFailure { Log.w(TAG, "decrypt pooled failed: ${it.message}") }
                 .getOrNull()
             Log.i(TAG, "decrypt match=$matchId → ${if (url != null) "OK" else "no url"}")
@@ -253,15 +272,37 @@ object StreamDecryptServer {
     }
 
     /** 池化解密：阻塞取票 → 就近取空闲槽（懒建 WebView）→ 解密 → 还票 */
-    private fun decryptPooled(html: String, matchId: String): String? {
+    private fun decryptPooled(html: String, matchId: String, baseUrl: String): String? {
         val ctx = appContext ?: return null
         poolSem.acquire()
         try {
             val slot = freeSlot()
             if (slot < 0) return null
+            activeDecrypts.incrementAndGet()
             try {
-                return decrypt(ensureWebView(ctx, slot), html, matchId, slot)
+                val webView = ensureWebView(ctx, slot)
+                return try {
+                    decrypt(webView, html, matchId, baseUrl, slot)
+                } finally {
+                    // A resolved page may leave an autoplay media element alive. Unload it before
+                    // the slot becomes reusable so it cannot request audio focus after decryption.
+                    pendingUnloads.incrementAndGet()
+                    mainHandler.post {
+                        try {
+                            if (pool[slot] === webView) {
+                                runCatching {
+                                    webView.stopLoading()
+                                    webView.loadUrl("about:blank")
+                                }.onFailure { Log.w(TAG, "webview unload failed slot=$slot: ${it.message}") }
+                            }
+                        } finally {
+                            pendingUnloads.decrementAndGet()
+                            lastDecryptFinishedAtMs = android.os.SystemClock.elapsedRealtime()
+                        }
+                    }
+                }
             } finally {
+                activeDecrypts.decrementAndGet()
                 freeSlot(slot)
             }
         } finally {
@@ -292,7 +333,13 @@ object StreamDecryptServer {
      *  ⑬（2026-09-08）：零回调检测——12s 内 evaluateJavascript 一次回调都没有
      *  （正常未开播页也会秒回空串）说明该 WebView 已僵死（渲染进程死亡但回调未触发的
      *  形态，如 GPU 进程崩溃），返回 null 的同时请求主线程重建该槽，不留给下次再超时。 */
-    private fun decrypt(wv: WebView, html: String, matchId: String, slot: Int): String? {
+    private fun decrypt(
+        wv: WebView,
+        html: String,
+        matchId: String,
+        requestedBaseUrl: String,
+        slot: Int,
+    ): String? {
         val latch = CountDownLatch(1)
         val result = AtomicReference<String?>(null)
         val callbacks = java.util.concurrent.atomic.AtomicInteger(0)
@@ -303,7 +350,7 @@ object StreamDecryptServer {
                 // 槽位 WebView 可能在本次解密进行中被 rebuildSlot 销毁（渲染进程
                 // 崩溃自愈）——evaluateJavascript 会抛 IllegalStateException，按超时返回
                 runCatching {
-                    wv.evaluateJavascript("window.__otv||''") { quoted ->
+                    wv.evaluateJavascript(READ_JS) { quoted ->
                         callbacks.incrementAndGet()
                         // evaluateJavascript 返回值是 JSON 字符串字面量，反转义为原始文本
                         val raw = runCatching {
@@ -327,7 +374,10 @@ object StreamDecryptServer {
             try {
                 // base 带上播放器路径+id：与源站 iframe 环境一致（location.href 含 matchId）
                 wv.loadDataWithBaseURL(
-                    PLAYER_HOST + "ballbar.php?id=" + matchId,
+                    StreamDecryptPolicy.baseUrl(
+                        requestedBaseUrl,
+                        PLAYER_HOST + "ballbar.php?id=" + matchId,
+                    ),
                     HOOK_JS + html,
                     "text/html",
                     "utf-8",
@@ -355,14 +405,106 @@ object StreamDecryptServer {
 
     /** 与 node/QuickJS 版 extractStreamUrl 同语义：m3u8.html?id= 优先，.m3u8 直链兜底 */
     private fun extractUrl(written: String): String? {
+        return StreamDecryptPolicy.extractUrl(written)
+    }
+}
+
+internal data class StreamDecryptRequest(val path: String, val body: String)
+
+/**
+ * Reads one local HTTP request without mixing byte and character lengths.
+ *
+ * JSON is UTF-8, so Content-Length counts bytes rather than decoded characters. Reading the
+ * body through a character reader can truncate or corrupt a player page containing multibyte
+ * text. Headers stay byte-oriented and the body is decoded only after all declared bytes arrive.
+ */
+internal object StreamDecryptHttpPolicy {
+    private const val MAX_HEADER_BYTES = 16 * 1024
+    private const val MAX_BODY_BYTES = 8 * 1024 * 1024
+
+    fun read(input: InputStream): StreamDecryptRequest {
+        val buffered = input.buffered()
+        val headerBytes = ByteArrayOutputStream()
+        var delimiterState = 0
+        while (delimiterState < 4) {
+            val next = buffered.read()
+            if (next < 0) throw IllegalArgumentException("incomplete headers")
+            headerBytes.write(next)
+            if (headerBytes.size() > MAX_HEADER_BYTES) {
+                throw IllegalArgumentException("headers too large")
+            }
+            delimiterState = when {
+                delimiterState == 0 && next == '\r'.code -> 1
+                delimiterState == 1 && next == '\n'.code -> 2
+                delimiterState == 2 && next == '\r'.code -> 3
+                delimiterState == 3 && next == '\n'.code -> 4
+                next == '\r'.code -> 1
+                else -> 0
+            }
+        }
+
+        val headerText = headerBytes.toByteArray().toString(Charsets.ISO_8859_1)
+        val lines = headerText.split("\r\n")
+        val requestParts = lines.firstOrNull().orEmpty().split(' ').filter { it.isNotBlank() }
+        if (requestParts.size < 2 || !requestParts[0].equals("POST", ignoreCase = true)) {
+            throw IllegalArgumentException("unsupported method")
+        }
+
+        var contentLength: Int? = null
+        for (line in lines.drop(1)) {
+            if (line.isBlank()) continue
+            val name = line.substringBefore(':', "").trim()
+            val value = line.substringAfter(':', "").trim()
+            when {
+                name.equals("Content-Length", ignoreCase = true) -> {
+                    val parsed = value.toIntOrNull()
+                        ?: throw IllegalArgumentException("invalid content length")
+                    if (contentLength != null && contentLength != parsed) {
+                        throw IllegalArgumentException("conflicting content length")
+                    }
+                    contentLength = parsed
+                }
+                name.equals("Transfer-Encoding", ignoreCase = true) ->
+                    throw IllegalArgumentException("transfer encoding unsupported")
+            }
+        }
+        val length = contentLength ?: throw IllegalArgumentException("missing content length")
+        if (length < 0 || length > MAX_BODY_BYTES) {
+            throw IllegalArgumentException("body too large")
+        }
+
+        val body = ByteArray(length)
+        var read = 0
+        while (read < length) {
+            val count = buffered.read(body, read, length - read)
+            if (count < 0) throw IllegalArgumentException("incomplete body")
+            read += count
+        }
+        return StreamDecryptRequest(requestParts[1], body.toString(Charsets.UTF_8))
+    }
+}
+
+/** Pure validation and extraction rules shared by the local decrypt bridge. */
+internal object StreamDecryptPolicy {
+    /** New encrypted players must use their real public HTTPS page as the script base. */
+    fun baseUrl(candidate: String?, legacyFallback: String): String {
+        val value = candidate?.trim().orEmpty()
+        if (value.isEmpty()) return legacyFallback
+        val uri = runCatching { URI(value) }.getOrNull() ?: return legacyFallback
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank() ||
+            uri.userInfo != null
+        ) return legacyFallback
+        return value
+    }
+
+    fun extractUrl(written: String): String? {
         val fm = Regex("m3u8\\.html\\?id=([^\"'\\s<]*)").find(written)
         if (fm != null) {
             val url = runCatching { URLDecoder.decode(fm.groupValues[1], "UTF-8") }
                 .getOrElse { fm.groupValues[1] }
             if (url.startsWith("http://") || url.startsWith("https://")) return url
         }
-        val dm = Regex("https?://[^\\s\"'<>\\\\]+\\.m3u8[^\\s\"'<>\\\\]*", RegexOption.IGNORE_CASE)
-            .find(written)
-        return dm?.value
+        return Regex("https?://[^\\s\"'<>\\\\]+\\.m3u8[^\\s\"'<>\\\\]*", RegexOption.IGNORE_CASE)
+            .find(written)?.value
     }
 }

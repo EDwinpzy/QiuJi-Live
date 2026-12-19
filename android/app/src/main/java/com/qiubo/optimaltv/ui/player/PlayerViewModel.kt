@@ -8,6 +8,7 @@ import com.qiubo.optimaltv.OtvLog
 import com.qiubo.optimaltv.data.model.LiveSourceLine
 import com.qiubo.optimaltv.data.model.LiveStreamSource
 import com.qiubo.optimaltv.data.prefs.SettingsStore
+import com.qiubo.optimaltv.data.repo.LiveRepository
 import com.qiubo.optimaltv.data.repo.LiveSourcePolicy
 import com.qiubo.optimaltv.playback.EnginePlayState
 import com.qiubo.optimaltv.playback.EngineRegistry
@@ -40,6 +41,35 @@ private fun upstreamFingerprint(relayUrl: String): String {
         ?.takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: return "unknown"
     return java.security.MessageDigest.getInstance("SHA-256").digest(upstream.toByteArray(Charsets.UTF_8))
         .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+}
+
+private data class RecoveryOrigin(
+    val sessionGeneration: Int,
+    val line: Int,
+    val engine: MediaEngine,
+    val engineEpoch: Int,
+    val positionMs: Long,
+    val renderedFrames: Int,
+)
+
+private data class PendingSession(
+    val lineIdx: Int,
+    val line: LiveSourceLine,
+    val source: String?,
+    val playUrl: String,
+    val windowMs: Long,
+    val segmentMs: Long,
+    val requestGeneration: Int,
+    val referer: String? = null,
+)
+
+private sealed interface SessionResolution {
+    data class Resolved(val pending: PendingSession) : SessionResolution
+    object Missing : SessionResolution
+    object SourceOffline : SessionResolution
+    object SourceMismatch : SessionResolution
+    object TemporaryFailure : SessionResolution
+    object Stale : SessionResolution
 }
 
 internal object PlaybackRecoveryCoordinationPolicy {
@@ -107,6 +137,7 @@ data class PlayerUiState(
     val controlsVisible: Boolean = false,
     val isLive: Boolean = true,
     val srcPickerVisible: Boolean = false,
+    val scanningSources: Boolean = false,
     val bufferedAheadMs: Long = 0,
     val engineEpoch: Int = 0,
     val fatalMsg: String? = null,
@@ -119,6 +150,7 @@ data class PlayerScreenUiState(
     val sourceResolving: Boolean = false,
     val playState: EnginePlayState = EnginePlayState.IDLE,
     val srcPickerVisible: Boolean = false,
+    val scanningSources: Boolean = false,
     val engineEpoch: Int = 0,
     val fatalMsg: String? = null,
 )
@@ -129,6 +161,7 @@ internal fun PlayerUiState.screenProjection(): PlayerScreenUiState = PlayerScree
     sourceResolving = sourceResolving,
     playState = playState,
     srcPickerVisible = srcPickerVisible,
+    scanningSources = scanningSources,
     engineEpoch = engineEpoch,
     fatalMsg = fatalMsg,
 )
@@ -177,12 +210,16 @@ class PlayerViewModel(
     private var startedThisSession = false
     private var awaitingPrepare = false
     private var sessionGen = 0
+    private var sessionRequestGen = 0
     private var handledEndedSessionGen = -1
     private var stallRecoveries = 0
     private var recoveryAttempt = 0
     private var stallRecoveryJob: Job? = null
     private var stallRecoveryGeneration = 0
+    private var sourceReplacementJob: Job? = null
+    private var sourceReplacementGeneration = 0
     private var triedLines = mutableSetOf<Int>()
+    private val offlineLines = mutableSetOf<Int>()
     private var watchdogJob: Job? = null
     private var stallJob: Job? = null
     private var healthJob: Job? = null
@@ -190,6 +227,8 @@ class PlayerViewModel(
     private val windowProbeClient by lazy {
         okhttp3.OkHttpClient.Builder()
             .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+            // Optional HLS hint: never hold the actual player behind a slow manifest.
+            .callTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
             .build()
     }
@@ -199,6 +238,9 @@ class PlayerViewModel(
     private var liveEndedRecoveries = 0
     private var liveAutoRetryJob: Job? = null
     private var liveAutoRetries = 0
+    private val automaticScanMatches = mutableSetOf<String>()
+    private var automaticScanJob: Job? = null
+    private val completeResolvedLines = mutableSetOf<Int>()
     private val liveSrcs = mutableListOf<String>()
     private val liveReferers = mutableMapOf<String, String>()
     private var liveMatchId: String? = null
@@ -225,27 +267,69 @@ class PlayerViewModel(
         liveAutoRetries++
         liveAutoRetryJob = viewModelScope.launch {
             delay(30_000)
-            if (_ui.value.fatalMsg != null && _ui.value.isLive) {
-                triedLines.clear()
-                _ui.value = _ui.value.copy(fatalMsg = null)
-                boot(fresh = true)
+            val state = _ui.value
+            if (state.fatalMsg == null || !state.isLive) return@launch
+            val next = nextUntriedSource()
+            if (PlaybackSessionPolicy.liveAutoRetryAction(next != null) ==
+                PlaybackSessionPolicy.LiveAutoRetryAction.SWITCH_EXISTING
+            ) {
+                OtvLog.i("直播自动重试：复用现有线路 line=${checkNotNull(next)}")
+                _ui.value = state.copy(fatalMsg = null)
+                markAutoSwitch(checkNotNull(next))
+                startSession(checkNotNull(next), reuseResolvedUrl = true)
+                return@launch
+            }
+            OtvLog.i("直播自动重试：现有线路已全部尝试，重新扫描并保留可用线路")
+            automaticScanMatches += matchId
+            automaticScanJob?.cancel()
+            lastScanAt = android.os.SystemClock.elapsedRealtime()
+            _ui.value = state.copy(fatalMsg = null, sourceResolving = true, scanningSources = true)
+            val discovery = try {
+                Graph.live.liveStreamDiscovery(matchId, fresh = true, complete = true)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                OtvLog.w("直播自动重试完整扫描失败: ${failure.message}")
+                LiveRepository.LiveStreamDiscovery(emptyList(), complete = false, retryable = true)
+            }
+            currentCoroutineContext().ensureActive()
+            val added = appendLiveSources(discovery.sources, completeResolved = discovery.complete)
+            OtvLog.i(
+                "直播自动重试完整扫描 complete=${discovery.complete} retryable=${discovery.retryable}",
+            )
+            _ui.value = _ui.value.copy(sourceResolving = false, scanningSources = false)
+            val refreshed = _ui.value
+            val candidate = added.firstOrNull()?.let { liveSrcs.indexOf(it.source) }
+                ?: run {
+                    // Every retained line was already spent. The complete scan refreshed their
+                    // URLs, so make them eligible again without discarding the list.
+                    triedLines.clear()
+                    nextUntriedSource()
+                }
+            if (candidate == null) {
+                stopForFatal()
+                _ui.value = refreshed.copy(fatalMsg = "直播信号暂不可用")
+                scheduleLiveAutoRetry()
+            } else {
+                startSession(candidate, reuseResolvedUrl = true)
             }
         }
     }
-    /** 直播：与 lines 平行的后端动态信号源 ID，续签时只重解析当前源 */
-    private suspend fun refreshLiveSource(source: String, fallbackName: String = ""): LiveStreamSource? {
-    val currentMatchId = liveMatchId ?: return null
+    /** 直播：与 lines 平行的后端动态信号源 ID，续签时只重解析当前源。 */
+    private suspend fun refreshLiveSource(
+        source: String,
+        fallbackName: String = "",
+    ): LiveRepository.LiveStreamRefreshResult {
+    val currentMatchId = liveMatchId
+        ?: return LiveRepository.LiveStreamRefreshResult.TemporaryFailure
     return Graph.live.refreshLiveStreamSource(
         matchId = currentMatchId,
         source = source,
         fresh = true,
         fallbackName = fallbackName,
         fallbackReferer = liveReferers[source].orEmpty(),
-    )?.also { liveReferers[it.source] = it.referer }
+    )
 }
-
-private suspend fun refreshLivePlaybackUrl(source: String, fallbackName: String = ""): String? =
-    refreshLiveSource(source, fallbackName)?.playbackUrl
 private fun installEngine(newEngine: MediaEngine) {
         engine = newEngine
         engineEpochCounter++
@@ -278,15 +362,23 @@ private fun installEngine(newEngine: MediaEngine) {
             if (m != null) _ui.value = _ui.value.copy(title = "${m.home} 对阵 ${m.away}")
         }
         // 后端在本次请求内解析、探测所有候选线；按它返回的可播放线路及优先顺序展示。
+        scanJob?.cancel()
+        scanJob = null
+        automaticScanJob?.cancel()
+        automaticScanJob = null
+        cancelSourceReplacement()
+        lastScanAt = null
+        completeResolvedLines.clear()
+        offlineLines.clear()
         liveSrcs.clear()
         livePlayingUrl = null
         relayBroken.clear()
         liveReferers.clear()
         _ui.value = _ui.value.copy(
-            lines = emptyList(), activeLine = 0, isLive = true,
+            lines = emptyList(), activeLine = 0, isLive = true, scanningSources = false,
             sourceResolving = true, fatalMsg = null, controlsVisible = false,
         )
-        val sources = try {
+        var sources = try {
             Graph.live.liveStreamSources(matchId, fresh = fresh)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
@@ -294,13 +386,35 @@ private fun installEngine(newEngine: MediaEngine) {
             OtvLog.w("bootLive 动态线路解析失败 match=$matchId: ${failure.message}")
             emptyList()
         }
+        if (sources.isEmpty()) {
+            // 快速窗口只负责尽快起播。加密播放器可能仍在 WebView 队列里排队，
+            // 因此空结果必须立刻进入完整扫描，而不是先报错再等 30 秒重试。
+            _ui.value = _ui.value.copy(sourceResolving = true, scanningSources = true)
+            val discovery = try {
+                Graph.live.liveStreamDiscovery(matchId, fresh = true, complete = true)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                OtvLog.w("bootLive 完整线路补搜失败 match=$matchId: ${failure.message}")
+                LiveRepository.LiveStreamDiscovery(emptyList(), complete = false, retryable = true)
+            }
+            sources = discovery.sources
+            OtvLog.i(
+                "bootLive 完整补搜 match=$matchId 可播放信号源=${sources.size} 个 " +
+                    "complete=${discovery.complete} retryable=${discovery.retryable}",
+            )
+            automaticScanMatches += matchId
+            automaticScanJob?.cancel()
+            lastScanAt = android.os.SystemClock.elapsedRealtime()
+            if (discovery.complete) completeResolvedLines += sources.indices
+        }
         currentCoroutineContext().ensureActive()
-        _ui.value = _ui.value.copy(sourceResolving = false)
-        val remembered = runCatching { Graph.settings.liveLastSrc() }.getOrNull().orEmpty()
+        _ui.value = _ui.value.copy(sourceResolving = false, scanningSources = false)
+        val remembered = runCatching { Graph.settings.liveLastSrc(matchId) }.getOrNull().orEmpty()
         val availableIds = sources.map { it.source }
         val preferred = LiveSourcePolicy.preferred(remembered, availableIds)
         if (preferred.isNotBlank() && remembered.isNotBlank() && remembered != preferred) {
-            runCatching { Graph.settings.rememberLiveLastSrc(preferred) }
+            runCatching { Graph.settings.rememberLiveLastSrc(matchId, preferred) }
         }
         OtvLog.i("bootLive match=$matchId 可播放信号源=${sources.size} 个")
         if (sources.isEmpty()) {
@@ -332,6 +446,106 @@ private fun installEngine(newEngine: MediaEngine) {
         startSession(selIdx, reuseResolvedUrl = true)
     }
 
+    private var scanJob: Job? = null
+    private var lastScanAt: Long? = null
+
+    private fun appendLiveSources(
+        scanned: List<LiveStreamSource>,
+        completeResolved: Boolean,
+    ): List<LiveStreamSource> {
+        val extra = LiveSourcePolicy.additions(liveSrcs, scanned)
+        val scannedBySource = scanned.associateBy { it.source }
+        val updated = _ui.value.lines.toMutableList()
+        liveSrcs.forEachIndexed { index, source ->
+            val refreshed = scannedBySource[source]
+            if (refreshed == null) {
+                // Absence from a scan is not proof of removal: the route may only have failed
+                // its probe. Only the single-source error_code may mark a stable ID offline.
+                return@forEachIndexed
+            }
+            updated[index] = LiveSourceLine(refreshed.name, refreshed.playbackUrl)
+            liveReferers[source] = refreshed.referer
+            offlineLines -= index
+            if (completeResolved) {
+                completeResolvedLines += index
+            }
+        }
+        _ui.value = _ui.value.copy(lines = updated)
+        liveSrcs.addAll(extra.map { it.source })
+        liveReferers.putAll(extra.associate { it.source to it.referer })
+        if (extra.isNotEmpty()) {
+            _ui.value = _ui.value.copy(lines = _ui.value.lines + extra.map {
+                LiveSourceLine(it.name, it.playbackUrl)
+            })
+            if (completeResolved) {
+                completeResolvedLines += (liveSrcs.size - extra.size until liveSrcs.size)
+            }
+        }
+        OtvLog.i("直播补搜 match=$liveMatchId 新增=${extra.size} 合计=${liveSrcs.size}")
+        return extra
+    }
+
+    // Add only new IDs. Reordering existing indices would change the active source,
+    // the user's focus and the recovery history during playback.
+    private fun scanRemainingSources(automatic: Boolean) {
+        val id = liveMatchId ?: return
+        if (liveSrcs.isEmpty() || scanJob?.isActive == true) return
+        if (automatic && !PlaybackSessionPolicy.shouldStartAutomaticScan(id, automaticScanMatches)) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lastScanAt?.let { now - it < 20_000 } == true) return
+        lastScanAt = now
+        // A manual complete scan satisfies the one automatic discovery for this match too.
+        automaticScanMatches += id
+        automaticScanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            _ui.value = _ui.value.copy(scanningSources = true)
+            try {
+                val discovery = Graph.live.liveStreamDiscovery(id, fresh = true, complete = true)
+                currentCoroutineContext().ensureActive()
+                if (id != liveMatchId) return@launch
+                appendLiveSources(discovery.sources, completeResolved = discovery.complete)
+                OtvLog.i(
+                    "直播补搜完成 complete=${discovery.complete} retryable=${discovery.retryable}",
+                )
+            } finally {
+                if (isActive) _ui.value = _ui.value.copy(scanningSources = false)
+            }
+        }
+    }
+
+    /** Complete discovery is deliberately delayed until the current stream proves stable. */
+    private fun scheduleAutomaticSourceScan() {
+        val id = liveMatchId ?: return
+        if (id in automaticScanMatches) return
+        automaticScanJob?.cancel()
+        val scheduledGeneration = sessionGen
+        val scheduledLine = _ui.value.activeLine
+        automaticScanJob = viewModelScope.launch {
+            var stableMs = 0L
+            while (isActive && stableMs < PlaybackSessionPolicy.AUTOMATIC_SOURCE_SCAN_STABLE_MS) {
+                delay(1_000)
+                val state = _ui.value
+                val engineState = if (hasEngine()) engine.uiState.value else null
+                val stable = PlaybackSessionPolicy.automaticScanReady(
+                    matchCurrent = id == liveMatchId,
+                    sessionCurrent = scheduledGeneration == sessionGen,
+                    lineCurrent = scheduledLine == state.activeLine &&
+                        state.activeLine in state.lines.indices,
+                    started = startedThisSession,
+                    awaitingPrepare = awaitingPrepare,
+                    sourceResolving = state.sourceResolving,
+                    fatal = state.fatalMsg != null,
+                    ready = engineState?.state == EnginePlayState.READY,
+                    playing = engineState?.isPlaying == true,
+                    recoveryInFlight = stallRecoveryJob?.isActive == true,
+                )
+                stableMs = if (stable) stableMs + 1_000 else 0L
+            }
+            if (!isActive) return@launch
+            scanRemainingSources(automatic = true)
+        }
+    }
+
     /** Refresh the selected live URL periodically and when a stall recovery requests it. */
     private fun startLiveRenewal() {
         renewJob?.cancel()
@@ -349,29 +563,61 @@ private fun installEngine(newEngine: MediaEngine) {
                 val playingUrl = livePlayingUrl
                 if (playingUrl.isNullOrBlank()) continue
                 if (!s.isPlaying && s.playState == EnginePlayState.READY) continue
+                // A confirmed offline ID must never be requested again on the 90-second loop.
+                if (idx in offlineLines) continue
+                // Offline replacement owns the session; never race it with a parallel renewal.
+                if (!PlaybackSessionPolicy.shouldRunRenewal(
+                        sourceReplacementJob?.isActive == true,
+                    )
+                ) continue
 
                 // Bind this network request to the selected source, session, and engine instance.
                 // A slow response from the previous line must never replace a newer selection.
                 val expectedEngine = engine
                 val expectedEngineEpoch = engineEpochCounter
                 val requestGeneration = sessionGen
-                val freshUrl = try {
-                    refreshLivePlaybackUrl(src)
+                val refreshed = try {
+                    refreshLiveSource(src)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
                     OtvLog.w("live renew: source refresh failed: ${failure.message}")
-                    null
+                    LiveRepository.LiveStreamRefreshResult.TemporaryFailure
                 }
                 if (!isCurrentPlaybackRequest(
                         requestGeneration, idx, expectedEngine, expectedEngineEpoch,
                     )) continue
-                if (freshUrl.isNullOrBlank()) {
-                    OtvLog.w("live renew：src=$src 解析失败（继续播当前流，下轮再试）")
-                    continue
+                // The replacement may have started while this request was in flight.
+                if (!PlaybackSessionPolicy.shouldRunRenewal(
+                        sourceReplacementJob?.isActive == true,
+                    )
+                ) continue
+                when (refreshed) {
+                    is LiveRepository.LiveStreamRefreshResult.Success -> Unit
+                    LiveRepository.LiveStreamRefreshResult.SourceOffline -> {
+                        OtvLog.w("live renew：src=$src 已确认下线，停止续签并启动换线")
+                        offlineLines += idx
+                        startOfflineSourceReplacement(idx)
+                        continue
+                    }
+                    LiveRepository.LiveStreamRefreshResult.SourceMismatch -> {
+                        OtvLog.w("live renew：src=$src 响应 ID 不一致（继续播当前流，不换线）")
+                        continue
+                    }
+                    LiveRepository.LiveStreamRefreshResult.TemporaryFailure -> {
+                        OtvLog.w("live renew：src=$src 暂时解析失败（继续播当前流，下轮再试）")
+                        continue
+                    }
                 }
+                val freshUrl = refreshed.source.playbackUrl
+                liveReferers[src] = refreshed.source.referer
+                if (userPaused || systemResumeNeeded || _ui.value.fatalMsg != null) continue
                 if (freshUrl == playingUrl) continue   // 签名未变化，无需动作
                 if (awaitingPrepare || _ui.value.sourceResolving || stallRecoveryJob?.isActive == true) continue
+                if (!PlaybackSessionPolicy.shouldRunRenewal(
+                        sourceReplacementJob?.isActive == true,
+                    )
+                ) continue
                 // HTTP 200 on an old manifest does not prove its signed segments remain usable.
                 // Prefer the new URL as soon as signing changes, before the old window expires.
                 if (!isCurrentPlaybackRequest(
@@ -454,11 +700,23 @@ private fun installEngine(newEngine: MediaEngine) {
 private fun handlePlaybackEnded() {
     if (handledEndedSessionGen == sessionGen) return
     handledEndedSessionGen = sessionGen
-    when (PlaybackSessionPolicy.actionAfterLiveEnd(liveEndedRecoveries)) {
+    if (_ui.value.activeLine in offlineLines) {
+        OtvLog.w("live HLS window ended on an offline source; replacing it")
+        startOfflineSourceReplacement(_ui.value.activeLine)
+        return
+    }
+    val next = nextUntriedSource()
+    when (PlaybackSessionPolicy.actionAfterLiveEnd(liveEndedRecoveries, next != null)) {
         PlaybackSessionPolicy.LiveEndAction.RESTART_CURRENT -> {
             liveEndedRecoveries++
             OtvLog.w("live HLS window ended; fresh-restart current line once")
             viewModelScope.launch { recreateEngineForRecovery(_ui.value.activeLine) }
+        }
+        PlaybackSessionPolicy.LiveEndAction.SWITCH_SOURCE -> {
+            val target = checkNotNull(next)
+            markAutoSwitch(target)
+            OtvLog.w("live HLS window ended again; switching to line=$target")
+            viewModelScope.launch { startSession(target) }
         }
         PlaybackSessionPolicy.LiveEndAction.STOP -> {
             val state = _ui.value
@@ -481,71 +739,149 @@ private suspend fun boot(fresh: Boolean = false) {
         scheduleLiveAutoRetry()
     }
 }
-private suspend fun startSession(
+
+/** Resolve and probe a candidate without changing the active session or selected line. */
+private suspend fun resolveSession(
     lineIdx: Int,
-    reuseResolvedUrl: Boolean = false,
-) {
-    val generation = ++sessionGen
+    reuseResolvedUrl: Boolean,
+    showResolving: Boolean = true,
+): SessionResolution {
+    val requestGeneration = ++sessionRequestGen
     val sessionEngine = engine
     val sessionEngineEpoch = engineEpochCounter
-    awaitingPrepare = false
-    startedThisSession = false
-    firstFrameRecorded = false
-    stallRecoveries = 0
-    triedLines += lineIdx
-    _ui.value = _ui.value.copy(activeLine = lineIdx, fatalMsg = null, sourceResolving = !reuseResolvedUrl)
-    val line = _ui.value.lines.getOrNull(lineIdx) ?: run {
-        _ui.value = _ui.value.copy(sourceResolving = false)
-        onLineFail("线路缺失（index=$lineIdx）")
-        return
+    if (!reuseResolvedUrl && showResolving) {
+        _ui.value = _ui.value.copy(sourceResolving = true)
+    }
+    val line = _ui.value.lines.getOrNull(lineIdx)
+    if (line == null) {
+        if (showResolving && requestGeneration == sessionRequestGen) {
+            _ui.value = _ui.value.copy(sourceResolving = false)
+        }
+        return SessionResolution.Missing
     }
     val source = liveSrcs.getOrNull(lineIdx)
-    val freshUrl = if (!reuseResolvedUrl && source != null) {
-        try {
-            refreshLivePlaybackUrl(source, line.label)
+    var playUrl = line.url
+    var referer = source?.let { liveReferers[it] }
+    if (!reuseResolvedUrl) {
+        if (source.isNullOrBlank()) {
+            if (showResolving && requestGeneration == sessionRequestGen) {
+                _ui.value = _ui.value.copy(sourceResolving = false)
+            }
+            return SessionResolution.TemporaryFailure
+        }
+        val refreshed = try {
+            refreshLiveSource(source, line.label)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             OtvLog.w("直播线路刷新失败 ${line.label}: ${failure.message}")
-            null
+            LiveRepository.LiveStreamRefreshResult.TemporaryFailure
         }
-    } else null
-    currentCoroutineContext().ensureActive()
-    if (!isCurrentPlaybackRequest(generation, lineIdx, sessionEngine, sessionEngineEpoch)) return
-    val playUrl = freshUrl ?: line.url
-    if (freshUrl != null) {
-        _ui.value = _ui.value.copy(
-            lines = _ui.value.lines.toMutableList().also { it[lineIdx] = line.copy(url = freshUrl) },
-        )
+        if (!isCurrentResolutionRequest(
+                requestGeneration, sessionEngine, sessionEngineEpoch,
+            )
+        ) return SessionResolution.Stale
+        when (refreshed) {
+            is LiveRepository.LiveStreamRefreshResult.Success -> {
+                playUrl = refreshed.source.playbackUrl
+                referer = refreshed.source.referer
+                liveReferers[source] = refreshed.source.referer
+                offlineLines -= lineIdx
+            }
+            LiveRepository.LiveStreamRefreshResult.SourceOffline -> {
+                offlineLines += lineIdx
+                if (showResolving && requestGeneration == sessionRequestGen) {
+                    _ui.value = _ui.value.copy(sourceResolving = false)
+                }
+                return SessionResolution.SourceOffline
+            }
+            LiveRepository.LiveStreamRefreshResult.SourceMismatch -> {
+                if (showResolving && requestGeneration == sessionRequestGen) {
+                    _ui.value = _ui.value.copy(sourceResolving = false)
+                }
+                return SessionResolution.SourceMismatch
+            }
+            LiveRepository.LiveStreamRefreshResult.TemporaryFailure -> {
+                if (showResolving && requestGeneration == sessionRequestGen) {
+                    _ui.value = _ui.value.copy(sourceResolving = false)
+                }
+                return SessionResolution.TemporaryFailure
+            }
+        }
     }
-    _ui.value = _ui.value.copy(sourceResolving = false)
-    if (playUrl.isBlank()) {
-        onLineFail("线路解析失败（${line.label}）")
+    currentCoroutineContext().ensureActive()
+    if (!isCurrentResolutionRequest(requestGeneration, sessionEngine, sessionEngineEpoch)) {
+        return SessionResolution.Stale
+    }
+    val (windowMs, segmentMs) = if (playUrl.contains("m3u8", ignoreCase = true)) {
+        probeLiveWindowMs(playUrl)
+    } else {
+        0L to 0L
+    }
+    currentCoroutineContext().ensureActive()
+    if (!isCurrentResolutionRequest(requestGeneration, sessionEngine, sessionEngineEpoch)) {
+        return SessionResolution.Stale
+    }
+    return SessionResolution.Resolved(
+        PendingSession(
+            lineIdx, line, source, playUrl, windowMs, segmentMs, requestGeneration, referer,
+        ),
+    )
+}
+
+private fun isCurrentResolutionRequest(
+    requestGeneration: Int,
+    expectedEngine: MediaEngine,
+    expectedEngineEpoch: Int,
+): Boolean = requestGeneration == sessionRequestGen &&
+    engine === expectedEngine && engineEpochCounter == expectedEngineEpoch
+
+/** Commit an already resolved candidate. This is the only place that replaces the live session. */
+private fun commitSession(pending: PendingSession) {
+    val sessionEngine = engine
+    val sessionEngineEpoch = engineEpochCounter
+    val generation = ++sessionGen
+    awaitingPrepare = false
+    startedThisSession = false
+    firstFrameRecorded = false
+    stallRecoveries = 0
+    triedLines += pending.lineIdx
+    _ui.value = _ui.value.copy(
+        activeLine = pending.lineIdx,
+        fatalMsg = null,
+        sourceResolving = false,
+        lines = if (pending.playUrl != pending.line.url) {
+            _ui.value.lines.toMutableList().also {
+                it[pending.lineIdx] = pending.line.copy(url = pending.playUrl)
+            }
+        } else {
+            _ui.value.lines
+        },
+    )
+    if (pending.playUrl.isBlank()) {
+        onLineFail("线路解析失败（${pending.line.label}）")
         return
     }
-    sessionViaRelay = playUrl.contains("/api/relay")
-    livePlayingUrl = playUrl
-    sessionUrl = playUrl
-    if (playUrl.contains("m3u8", ignoreCase = true)) {
-        val (windowMs, segmentMs) = probeLiveWindowMs(playUrl)
-        currentCoroutineContext().ensureActive()
-        if (!isCurrentPlaybackRequest(generation, lineIdx, sessionEngine, sessionEngineEpoch)) return
-        sessionEngine.setLiveWindowHintMs(windowMs, segmentMs)
+    sessionViaRelay = pending.playUrl.contains("/api/relay")
+    livePlayingUrl = pending.playUrl
+    sessionUrl = pending.playUrl
+    if (pending.playUrl.contains("m3u8", ignoreCase = true)) {
+        sessionEngine.setLiveWindowHintMs(pending.windowMs, pending.segmentMs)
     }
-    val sourceFingerprint = source?.takeIf { it.isNotBlank() }?.let {
+    val sourceFingerprint = pending.source?.takeIf { it.isNotBlank() }?.let {
         java.security.MessageDigest.getInstance("SHA-256").digest(it.toByteArray(Charsets.UTF_8))
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
     } ?: "unknown"
-    OtvLog.i("startSession line=$lineIdx engine=${sessionEngine.engineId} sourceFingerprint=$sourceFingerprint upstreamFingerprint=${upstreamFingerprint(playUrl)}")
+    OtvLog.i("startSession line=${pending.lineIdx} engine=${sessionEngine.engineId} sourceFingerprint=$sourceFingerprint upstreamFingerprint=${upstreamFingerprint(pending.playUrl)}")
     telemetry.mark(
         PlaybackTelemetry.Stage.PLAYER_PREPARE,
-        source = playUrl,
-        detail = "engine=${sessionEngine.engineId} line=$lineIdx",
+        source = pending.playUrl,
+        detail = "engine=${sessionEngine.engineId} line=${pending.lineIdx}",
     )
-    if (!isCurrentPlaybackRequest(generation, lineIdx, sessionEngine, sessionEngineEpoch)) return
+    if (!isCurrentPlaybackRequest(generation, pending.lineIdx, sessionEngine, sessionEngineEpoch)) return
     awaitingPrepare = true
     try {
-        sessionEngine.prepare(PrepareRequest(playUrl))
+        sessionEngine.prepare(PrepareRequest(pending.playUrl))
     } catch (cancelled: kotlinx.coroutines.CancellationException) {
         awaitingPrepare = false
         throw cancelled
@@ -559,6 +895,33 @@ private suspend fun startSession(
     armFirstFrameWatchdog()
     startStallMonitor()
     startHealthMonitor()
+}
+
+private suspend fun startSession(
+    lineIdx: Int,
+    reuseResolvedUrl: Boolean = false,
+) {
+    val requestGeneration = sessionRequestGen + 1
+    when (val resolution = resolveSession(lineIdx, reuseResolvedUrl)) {
+        is SessionResolution.Resolved -> commitSession(resolution.pending)
+        SessionResolution.SourceOffline -> {
+            if (requestGeneration == sessionRequestGen) startOfflineSourceReplacement(lineIdx)
+        }
+        SessionResolution.Missing -> {
+            if (requestGeneration == sessionRequestGen) onLineFail("线路缺失（index=$lineIdx）")
+        }
+        SessionResolution.SourceMismatch -> {
+            if (requestGeneration == sessionRequestGen) {
+                OtvLog.w("线路 $lineIdx 响应 ID 不一致：不切换，继续当前流")
+            }
+        }
+        SessionResolution.TemporaryFailure -> {
+            if (requestGeneration == sessionRequestGen) {
+                OtvLog.w("线路 $lineIdx 暂时解析失败：不切换，继续当前流")
+            }
+        }
+        SessionResolution.Stale -> Unit
+    }
 }
 
 private fun armFirstFrameWatchdog() {
@@ -599,13 +962,187 @@ private fun nextUntriedSource(): Int? {
     val state = _ui.value
     val now = android.os.SystemClock.elapsedRealtime()
     return state.lines.indices.firstOrNull { index ->
-        index != state.activeLine && index !in triedLines &&
+        index != state.activeLine && index !in triedLines && index !in offlineLines &&
             LongPlaybackHealthPolicy.canSwitchNow(now, lastAutoSwitchAt, index, state.activeLine)
     }
 }
 
 private fun markAutoSwitch(targetIndex: Int) {
     if (targetIndex != _ui.value.activeLine) lastAutoSwitchAt = android.os.SystemClock.elapsedRealtime()
+}
+
+private fun cancelSourceReplacement() {
+    sourceReplacementGeneration++
+    sourceReplacementJob?.cancel()
+    sourceReplacementJob = null
+}
+
+/**
+ * Replace a server-confirmed offline route without touching the current session until a fresh
+ * candidate has resolved. Existing complete-scan URLs are reused only after that scan proved
+ * every route, and every other candidate is resolved again before it can become active.
+ */
+private fun startOfflineSourceReplacement(offlineLine: Int) {
+    if (!hasEngine() || liveMatchId == null) return
+    offlineLines += offlineLine
+    when (
+        PlaybackSessionPolicy.liveSourceRefreshAction(
+            sourceOffline = true,
+            replacementInFlight = sourceReplacementJob?.isActive == true,
+        )
+    ) {
+        PlaybackSessionPolicy.LiveSourceRefreshAction.REPLACE_SOURCE -> Unit
+        PlaybackSessionPolicy.LiveSourceRefreshAction.WAIT_FOR_REPLACEMENT,
+        PlaybackSessionPolicy.LiveSourceRefreshAction.KEEP_CURRENT -> return
+    }
+    cancelStallRecovery()
+    val replacementGeneration = ++sourceReplacementGeneration
+    val originGeneration = sessionGen
+    val originLine = _ui.value.activeLine
+    val originEngine = engine
+    val originEngineEpoch = engineEpochCounter
+    sourceReplacementJob = viewModelScope.launch {
+        try {
+            var rescanned = false
+            while (isActive) {
+                val candidates = PlaybackSessionPolicy.replacementCandidates(
+                    lineCount = _ui.value.lines.size,
+                    activeLine = _ui.value.activeLine,
+                    offlineLines = offlineLines,
+                    completeResolvedLines = completeResolvedLines,
+                    triedLines = triedLines,
+                )
+                var switched = false
+                for ((position, candidate) in candidates.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    if (replacementGeneration != sourceReplacementGeneration ||
+                        originGeneration != sessionGen || originLine != _ui.value.activeLine ||
+                        engine !== originEngine || engineEpochCounter != originEngineEpoch
+                    ) return@launch
+                    val resolution = resolveSession(
+                        candidate,
+                        // A complete scan only orders candidates. Resolve again before commit so
+                        // an expiring signed URL can never become the active stream.
+                        reuseResolvedUrl = false,
+                        showResolving = false,
+                    )
+                    // Another selection, recovery, or engine change owns the session now.
+                    // Never let this replacement continue with a stale candidate result.
+                    if (resolution is SessionResolution.Stale ||
+                        resolution is SessionResolution.Missing
+                    ) return@launch
+                    when (
+                        PlaybackSessionPolicy.replacementCandidateAction(
+                            resolved = resolution is SessionResolution.Resolved,
+                            hasMoreCandidates = position < candidates.lastIndex,
+                            rescanned = rescanned,
+                        )
+                    ) {
+                        PlaybackSessionPolicy.ReplacementCandidateAction.SWITCH -> {
+                            val pending = (resolution as SessionResolution.Resolved).pending
+                            if (replacementGeneration != sourceReplacementGeneration ||
+                                originGeneration != sessionGen ||
+                                originLine != _ui.value.activeLine ||
+                                engine !== originEngine || engineEpochCounter != originEngineEpoch
+                            ) return@launch
+                            markAutoSwitch(candidate)
+                            commitReplacementSession(pending, originEngine, originEngineEpoch)
+                            switched = true
+                        }
+                        PlaybackSessionPolicy.ReplacementCandidateAction.TRY_NEXT -> Unit
+                        PlaybackSessionPolicy.ReplacementCandidateAction.RESCAN -> Unit
+                        PlaybackSessionPolicy.ReplacementCandidateAction.KEEP_CURRENT -> Unit
+                    }
+                    if (switched) return@launch
+                }
+                if (rescanned) {
+                    OtvLog.w("线路 $offlineLine 已下线，候选全部不可用，保留当前会话等待后续重试")
+                    return@launch
+                }
+                if (replacementGeneration != sourceReplacementGeneration ||
+                    originGeneration != sessionGen || originLine != _ui.value.activeLine ||
+                    engine !== originEngine || engineEpochCounter != originEngineEpoch
+                ) return@launch
+                rescanned = true
+                val replacementMatchId = liveMatchId ?: return@launch
+                val discovery = try {
+                    Graph.live.liveStreamDiscovery(replacementMatchId, fresh = true, complete = true)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    OtvLog.w("下线换线完整重扫失败: ${failure.message}")
+                    LiveRepository.LiveStreamDiscovery(emptyList(), complete = false, retryable = true)
+                }
+                currentCoroutineContext().ensureActive()
+                if (replacementMatchId != liveMatchId) return@launch
+                appendLiveSources(discovery.sources, completeResolved = discovery.complete)
+                OtvLog.i(
+                    "下线换线完整重扫 complete=${discovery.complete} retryable=${discovery.retryable}",
+                )
+            }
+        } finally {
+            if (replacementGeneration == sourceReplacementGeneration) sourceReplacementJob = null
+        }
+    }
+}
+
+/**
+ * A confirmed offline replacement bypasses the ordinary "original recovered" guard: keeping the
+ * dead route must never cancel the only path to a live candidate.
+ */
+private fun commitReplacementSession(
+    pending: PendingSession,
+    expectedEngine: MediaEngine,
+    expectedEngineEpoch: Int,
+) {
+    if (!hasEngine() || engine !== expectedEngine || engineEpochCounter != expectedEngineEpoch) return
+    val generation = ++sessionGen
+    val lineIdx = pending.lineIdx
+    startedThisSession = false
+    firstFrameRecorded = false
+    awaitingPrepare = true
+    _ui.value = _ui.value.copy(
+        activeLine = lineIdx,
+        fatalMsg = null,
+        sourceResolving = false,
+        lines = _ui.value.lines.toMutableList().also {
+            it[lineIdx] = pending.line.copy(url = pending.playUrl)
+        },
+    )
+    triedLines += lineIdx
+    offlineLines -= lineIdx
+    sessionViaRelay = pending.playUrl.contains("/api/relay")
+    livePlayingUrl = pending.playUrl
+    sessionUrl = pending.playUrl
+    pending.source?.let { source ->
+        pending.referer?.let { liveReferers[source] = it }
+    }
+    if (pending.playUrl.contains("m3u8", ignoreCase = true)) {
+        expectedEngine.setLiveWindowHintMs(pending.windowMs, pending.segmentMs)
+    }
+    OtvLog.i(
+        "下线换线提交 line=$lineIdx sourceFingerprint=${pending.source.orEmpty()} " +
+            "upstreamFingerprint=${upstreamFingerprint(pending.playUrl)}",
+    )
+    cancelStallRecovery()
+    renewJob?.cancel()
+    if (!isCurrentPlaybackRequest(generation, lineIdx, expectedEngine, expectedEngineEpoch)) return
+    try {
+        expectedEngine.swapSource(pending.playUrl)
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        awaitingPrepare = false
+        throw cancelled
+    } catch (failure: Exception) {
+        awaitingPrepare = false
+        startedThisSession = false
+        onLineFail("下线换线起播失败: ${failure.message ?: "未知错误"}")
+        return
+    }
+    armWatchdog()
+    armFirstFrameWatchdog()
+    startStallMonitor()
+    startHealthMonitor()
+    startLiveRenewal()
 }
 private fun armWatchdog() {
     watchdogJob?.cancel()
@@ -628,6 +1165,7 @@ private fun startStallMonitor() {
             while (isActive) {
                 delay(1_000)
                 val s = _ui.value
+                if (!startedThisSession || awaitingPrepare || s.sourceResolving || s.fatalMsg != null) continue
                 val renderedFrames = if (hasEngine()) {
                     runCatching { engine.decoderStats()?.rendered ?: -1 }.getOrDefault(-1)
                 } else {
@@ -638,8 +1176,10 @@ private fun startStallMonitor() {
                     // 2026-09-28：buffer 还在涨 = 正常补片，不是卡死。旧版只看
                     // 「BUFFERING 满 8s」就把正常抖动判成卡死并换线（用户侧观感是
                     // 「看十几分钟莫名换台」）。现在交给策略结合 buffer 增长判定。
-                    val bufferGrowing = s.bufferedAheadMs > lastBuf
-                    if (bufferGrowing) {
+                    if (PlaybackSessionPolicy.bufferingProgressed(
+                            lastBuf, s.bufferedAheadMs, lastPos, s.positionMs, lastRendered, renderedFrames,
+                        )
+                    ) {
                         if (lastBufferAction != LongPlaybackHealthPolicy.Action.HEALTHY) {
                             telemetry.mark(
                                 PlaybackTelemetry.Stage.BUFFER_END,
@@ -748,13 +1288,16 @@ private fun startStallMonitor() {
             while (isActive) {
                 delay(HEALTH_TICK_MS)
                 val s = _ui.value
-                if (!hasEngine() || s.fatalMsg != null) {
+                if (!hasEngine() || awaitingPrepare || s.sourceResolving || s.fatalMsg != null) {
+                    healthyTicks = 0
                     frozenTicks = 0; lastRendered = -1; lastPos = -1L
                     continue
                 }
                 val es = engine.uiState.value
                 val dec = runCatching { engine.decoderStats() }.getOrNull()
+                val sampleGeneration = sessionGen
                 backendAlive = probeBackendAlive()
+                if (sampleGeneration != sessionGen || !isActive) continue
                 val playing = es.state == EnginePlayState.READY && es.isPlaying && !userPaused
                 val renderedFramesAdvanced = PlaybackRecoveryCoordinationPolicy.renderedFramesAdvanced(
                     previous = lastRendered,
@@ -781,6 +1324,10 @@ private fun startStallMonitor() {
                     if (healthyTicks >= HEALTH_HEALTHY_TICKS) {
                         healthyTicks = 0
                         recoveryAttempt = 0
+                        liveEndedRecoveries = 0
+                        triedLines = PlaybackSessionPolicy.healthyLineHistory(
+                            triedLines, s.activeLine,
+                        ).toMutableSet()
                         if (sameLineRetries != 0) {
                             sameLineRetries = 0
                             OtvLog.i("本线稳定播放 60s → 同线重试配额恢复")
@@ -919,6 +1466,19 @@ private fun startStallMonitor() {
     private fun recoverPlaybackStall(reason: String) {
     val state = _ui.value
     if (!hasEngine() || state.fatalMsg != null) return
+    // A confirmed-offline replacement already owns the session; do not start a second recovery.
+    if (!PlaybackSessionPolicy.shouldStartStallRecovery(
+            sourceReplacementJob?.isActive == true,
+        )
+    ) {
+        OtvLog.i("live recovery skipped: 下线换线进行中 reason=$reason")
+        return
+    }
+    if (state.activeLine in offlineLines) {
+        OtvLog.w("live recovery skipped for offline line=${state.activeLine}; replacing it")
+        startOfflineSourceReplacement(state.activeLine)
+        return
+    }
     if (!PlaybackRecoveryCoordinationPolicy.canStartRecovery(
             startedThisSession = startedThisSession,
             awaitingPrepare = awaitingPrepare,
@@ -946,16 +1506,16 @@ private fun startStallMonitor() {
                     if (next == null) recreateEngineForRecovery(current, requestToken)
                     else {
                         markAutoSwitch(next)
-                        startRecoverySession(requestToken, next)
+                        startRecoverySession(
+                            requestToken,
+                            next,
+                            reuseResolvedUrl = next in completeResolvedLines,
+                        )
                     }
                 }
                 RecoveryAction.RECREATE_ENGINE -> recreateEngineForRecovery(current, requestToken)
-                RecoveryAction.RESET_RUNTIME -> {
-                    com.qiubo.optimaltv.playback.StreamDecryptServer.reset()
-                    com.qiubo.optimaltv.BackendService.reboot(Graph.appContext, viewModelScope)
-                    delay(1_800)
-                    startRecoverySession(requestToken, current)
-                }
+                RecoveryAction.RESET_RUNTIME ->
+                    startRecoverySession(requestToken, current, resetRuntime = true)
                 RecoveryAction.GIVE_UP -> {
                     stopForFatal()
                     _ui.value = _ui.value.copy(fatalMsg = "播放持续卡顿，已完成自动恢复")
@@ -982,31 +1542,143 @@ private fun isCurrentStallRecovery(
         token: Int,
         line: Int,
         reuseResolvedUrl: Boolean = false,
+        recreateEngine: Boolean = false,
+        resetRuntime: Boolean = false,
     ) {
         if (token != stallRecoveryGeneration) return
-        startSession(line, reuseResolvedUrl = reuseResolvedUrl)
+        val origin = RecoveryOrigin(
+            sessionGeneration = sessionGen,
+            line = _ui.value.activeLine,
+            engine = engine,
+            engineEpoch = engineEpochCounter,
+            positionMs = engine.uiState.value.positionMs,
+            renderedFrames = runCatching { engine.decoderStats()?.rendered ?: -1 }.getOrDefault(-1),
+        )
+        val requestGeneration = sessionRequestGen + 1
+        val resolution = resolveSession(line, reuseResolvedUrl)
+        val pending = when (resolution) {
+            is SessionResolution.Resolved -> resolution.pending
+            SessionResolution.SourceOffline -> {
+                if (token == stallRecoveryGeneration && requestGeneration == sessionRequestGen) {
+                    startOfflineSourceReplacement(line)
+                }
+                return
+            }
+            SessionResolution.Missing -> {
+                if (token == stallRecoveryGeneration && requestGeneration == sessionRequestGen) {
+                    _ui.value = _ui.value.copy(sourceResolving = false)
+                    onLineFail("线路缺失（index=$line）")
+                }
+                return
+            }
+            SessionResolution.SourceMismatch -> {
+                if (token == stallRecoveryGeneration && requestGeneration == sessionRequestGen) {
+                    OtvLog.w("live recovery line=$line 响应 ID 不一致：保留当前流")
+                }
+                return
+            }
+            SessionResolution.TemporaryFailure -> {
+                if (token == stallRecoveryGeneration && requestGeneration == sessionRequestGen) {
+                    OtvLog.w("live recovery line=$line 暂时解析失败：保留当前流")
+                }
+                return
+            }
+            SessionResolution.Stale -> return
+        }
+        val state = _ui.value
+        val engineState = engine.uiState.value
+        val renderedFrames = runCatching { engine.decoderStats()?.rendered ?: -1 }.getOrDefault(-1)
+        val originalCurrent = sessionGen == origin.sessionGeneration &&
+            state.activeLine == origin.line && engine === origin.engine &&
+            engineEpochCounter == origin.engineEpoch
+        if (!PlaybackSessionPolicy.shouldCommitRecovery(
+                tokenCurrent = token == stallRecoveryGeneration,
+                originalSessionCurrent = originalCurrent,
+                ready = engineState.state == EnginePlayState.READY,
+                playing = engineState.isPlaying,
+                positionAdvanced = engineState.positionMs > origin.positionMs,
+                renderedFramesAdvanced = renderedFrames > origin.renderedFrames,
+            )
+        ) {
+            if (requestGeneration == sessionRequestGen) {
+                _ui.value = _ui.value.copy(sourceResolving = false)
+            }
+            OtvLog.i("live recovery token=$token line=$line cancelled; original playback is current")
+            return
+        }
+        if (recreateEngine) replaceEngineForRecovery()
+        if (resetRuntime) {
+            com.qiubo.optimaltv.playback.StreamDecryptServer.reset()
+            com.qiubo.optimaltv.BackendService.reboot(Graph.appContext, viewModelScope)
+            delay(1_800)
+        }
+        commitSession(pending)
         val generation = sessionGen
-        // Keep single-flight until READY or the existing 20s watchdog/onLineFail resolves prepare.
+        // Keep single-flight through URL resolution and prepare. READY, the 20s watchdog,
+        // or onLineFail resolves the latter.
         while (token == stallRecoveryGeneration && generation == sessionGen &&
-            awaitingPrepare && !startedThisSession && _ui.value.fatalMsg == null
+            PlaybackSessionPolicy.recoveryPending(
+                sourceResolving = _ui.value.sourceResolving,
+                awaitingPrepare = awaitingPrepare,
+            ) && !startedThisSession && _ui.value.fatalMsg == null
         ) {
             delay(100)
         }
     }
 
     private suspend fun recreateEngineForRecovery(line: Int, recoveryToken: Int? = null) {
-    val id = engine.engineId
-    runCatching { engine.release() }
-    installEngine(EngineRegistry.create(id, Graph.appContext))
-    _ui.value = _ui.value.copy(engineId = engine.engineId, engineName = engine.displayName, engineEpoch = engineEpochCounter)
-    collectEngineState()
-    if (recoveryToken != null) startRecoverySession(recoveryToken, line)
-    else startSession(line)
+    if (recoveryToken != null) {
+        startRecoverySession(recoveryToken, line, recreateEngine = true)
+        return
+    }
+    val requestGeneration = sessionRequestGen + 1
+    when (val resolution = resolveSession(line, reuseResolvedUrl = false)) {
+        is SessionResolution.Resolved -> {
+            replaceEngineForRecovery()
+            commitSession(resolution.pending)
+        }
+        SessionResolution.SourceOffline -> {
+            if (requestGeneration == sessionRequestGen) startOfflineSourceReplacement(line)
+        }
+        SessionResolution.Missing -> {
+            if (requestGeneration == sessionRequestGen) onLineFail("线路缺失（index=$line）")
+        }
+        SessionResolution.SourceMismatch -> {
+            if (requestGeneration == sessionRequestGen) {
+                OtvLog.w("live recovery line=$line 响应 ID 不一致：保留当前流")
+            }
+        }
+        SessionResolution.TemporaryFailure -> {
+            if (requestGeneration == sessionRequestGen) {
+                OtvLog.w("live recovery line=$line 暂时解析失败：保留当前流")
+            }
+        }
+        SessionResolution.Stale -> Unit
+    }
 }
+
+    private fun replaceEngineForRecovery() {
+        val id = engine.engineId
+        runCatching { engine.release() }
+        installEngine(EngineRegistry.create(id, Graph.appContext))
+        _ui.value = _ui.value.copy(
+            engineId = engine.engineId,
+            engineName = engine.displayName,
+            engineEpoch = engineEpochCounter,
+        )
+        collectEngineState()
+    }
+
+    private fun invalidateSessionRequests() {
+        sessionRequestGen++
+        _ui.value = _ui.value.copy(sourceResolving = false)
+    }
+
 private fun cancelStallRecovery() {
         stallRecoveryGeneration++
         stallRecoveryJob?.cancel()
         stallRecoveryJob = null
+        invalidateSessionRequests()
     }
 
     /** 手动切换直播线路时先重建播放器，避免旧请求覆盖当前线路。 */
@@ -1031,6 +1703,7 @@ private suspend fun onSessionStarted(posMs: Long) {
 private fun onFirstFrameRendered(posMs: Long) {
     if (firstFrameRecorded) return
     firstFrameRecorded = true
+    scheduleAutomaticSourceScan()
     firstFrameJob?.cancel()
     OtvLog.i("首帧输出 line=${_ui.value.activeLine} @$posMs ms")
     runCatching {
@@ -1074,7 +1747,13 @@ private fun onLineFail(reason: String) {
         return
     }
     val current = _ui.value.activeLine
-    val hasAlternate = _ui.value.lines.indices.any { it != current && it !in triedLines }
+    if (current in offlineLines) {
+        OtvLog.w("line fail($current): $reason → 当前线路已下线，不再同线重试")
+        startOfflineSourceReplacement(current)
+        return
+    }
+    val next = nextUntriedSource()
+    val hasAlternate = next != null
     when (PlaybackRecoveryPolicy.liveLineFailureAction(sameLineRetries, hasAlternate)) {
         RecoveryAction.REFRESH_CURRENT -> {
             sameLineRetries++
@@ -1083,7 +1762,6 @@ private fun onLineFail(reason: String) {
         }
         RecoveryAction.SWITCH_SOURCE -> {
             sameLineRetries = 0
-            val next = _ui.value.lines.indices.firstOrNull { it != current && it !in triedLines }
             if (next == null) {
                 stopForFatal()
                 _ui.value = _ui.value.copy(fatalMsg = reason)
@@ -1105,6 +1783,7 @@ private fun onLineFail(reason: String) {
 
     fun retry() {
     cancelStallRecovery()
+    cancelSourceReplacement()
     recoveryAttempt = 0
     triedLines.clear()
     sameLineRetries = 0
@@ -1123,28 +1802,70 @@ fun switchLine(idx: Int) {
     val state = _ui.value
     if (idx !in state.lines.indices || idx == state.activeLine) return
     cancelStallRecovery()
+    cancelSourceReplacement()
     recoveryAttempt = 0
     renewJob?.cancel()
-    sessionGen++
     liveEndedRecoveries = 0
-    awaitingPrepare = false
-    startedThisSession = false
-    recreateEngineForManualSourceChange()
-    _ui.value = _ui.value.copy(activeLine = idx, fatalMsg = null, sourceResolving = true, playState = EnginePlayState.BUFFERING)
     triedLines.clear()
     sameLineRetries = 0
     lastAutoSwitchAt = -1L
-    liveSrcs.getOrNull(idx)?.let { source ->
-        viewModelScope.launch { runCatching { settings.rememberLiveLastSrc(source) } }
-    }
+    val currentMatchId = liveMatchId
+    val source = liveSrcs.getOrNull(idx)
     touch()
-    val generation = sessionGen
+    val requestGeneration = sessionRequestGen + 1
     val selectedEngine = engine
     val selectedEpoch = engineEpochCounter
     viewModelScope.launch {
-        if (!isCurrentPlaybackRequest(generation, idx, selectedEngine, selectedEpoch)) return@launch
-        startSession(idx)
-        startLiveRenewal()
+        var committed = false
+        when (val resolution = resolveSession(idx, reuseResolvedUrl = false)) {
+            is SessionResolution.Resolved -> {
+                if (requestGeneration != sessionRequestGen ||
+                    engine !== selectedEngine || engineEpochCounter != selectedEpoch
+                ) return@launch
+                if (currentMatchId != null && source != null) {
+                    runCatching { settings.rememberLiveLastSrc(currentMatchId, source) }
+                }
+                recreateEngineForManualSourceChange()
+                commitSession(resolution.pending)
+                committed = true
+                startLiveRenewal()
+            }
+            SessionResolution.SourceOffline -> {
+                if (requestGeneration == sessionRequestGen) {
+                    OtvLog.w("手动选择的线路 $idx 已下线，保持当前流，不自动改选其他线路")
+                }
+            }
+            SessionResolution.Missing -> {
+                if (requestGeneration == sessionRequestGen) {
+                    OtvLog.w("手动选择的线路 $idx 不存在，保持当前流")
+                }
+            }
+            SessionResolution.SourceMismatch -> {
+                if (requestGeneration == sessionRequestGen) {
+                    OtvLog.w("手动选择的线路 $idx 响应 ID 不一致，保持当前流")
+                }
+            }
+            SessionResolution.TemporaryFailure -> {
+                if (requestGeneration == sessionRequestGen) {
+                    OtvLog.w("手动选择的线路 $idx 暂时解析失败，保持当前流")
+                }
+            }
+            SessionResolution.Stale -> Unit
+        }
+        if (committed) return@launch
+        // switchLine() cancels renewal before resolving, so every rejected selection must hand the
+        // still-current stream back to renewal. A confirmed-offline active line never renews again.
+        val activeLine = _ui.value.activeLine
+        if (PlaybackSessionPolicy.shouldResumeRenewalAfterManualRejection(
+                requestCurrent = requestGeneration == sessionRequestGen,
+                activeLineOffline = activeLine in offlineLines,
+                replacementInFlight = sourceReplacementJob?.isActive == true,
+            )
+        ) {
+            startLiveRenewal()
+        } else if (requestGeneration == sessionRequestGen && activeLine in offlineLines) {
+            startOfflineSourceReplacement(activeLine)
+        }
     }
 }
 // ---- 直播信号源选择条（直播播放器唯一控件，需求 足球#14）----
@@ -1152,6 +1873,7 @@ fun switchLine(idx: Int) {
     /** OK/菜单键呼出/收起信号源选择条 */
     fun toggleSrcPicker() {
         _ui.value = _ui.value.copy(srcPickerVisible = !_ui.value.srcPickerVisible)
+        if (_ui.value.srcPickerVisible) scanRemainingSources(automatic = false)
         touch()
     }
 
@@ -1190,6 +1912,7 @@ fun onHostResume() {
 }
 override fun onCleared() {
     runCatching { if (hasEngine()) engine.release() }
+    cancelSourceReplacement()
     renewJob?.cancel()
     liveAutoRetryJob?.cancel()
     firstFrameJob?.cancel()

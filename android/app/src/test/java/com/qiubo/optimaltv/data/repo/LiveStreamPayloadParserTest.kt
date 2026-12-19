@@ -90,6 +90,52 @@ class LiveStreamPayloadParserTest {
     }
 
     @Test
+    fun `refresh classifies source offline separately from temporary failures`() {
+        val offline = LiveStreamPayloadParser.refresh(
+            JSONObject("""{"url":null,"error":"该线路已下线","error_code":"source_offline"}"""),
+            requestedSource = "88z_d9b6765d5c5b7902",
+        )
+        val busy = LiveStreamPayloadParser.refresh(
+            JSONObject("""{"url":null,"error":"线路解密繁忙"}"""),
+            requestedSource = "88z_d9b6765d5c5b7902",
+        )
+
+        assertEquals(LiveStreamRefresh.SourceOffline, offline)
+        assertEquals(LiveStreamRefresh.TemporaryFailure, busy)
+    }
+
+    @Test
+    fun `refresh classifies mismatched and successful responses`() {
+        val mismatch = LiveStreamPayloadParser.refresh(
+            JSONObject("""{"url":"https://cdn.example/other.m3u8","source":"other-line"}"""),
+            requestedSource = "88z_d9b6765d5c5b7902",
+        )
+        val success = LiveStreamPayloadParser.refresh(
+            JSONObject("""{"url":"https://cdn.example/renewed.m3u8","source":"88z_d9b6765d5c5b7902"}"""),
+            requestedSource = "88z_d9b6765d5c5b7902",
+        )
+
+        assertEquals(LiveStreamRefresh.SourceMismatch, mismatch)
+        assertTrue(success is LiveStreamRefresh.Success)
+        assertEquals(
+            "https://cdn.example/renewed.m3u8",
+            (success as LiveStreamRefresh.Success).payload.url,
+        )
+    }
+
+    @Test
+    fun `mismatched source wins over an offline error code`() {
+        val mismatch = LiveStreamPayloadParser.refresh(
+            JSONObject(
+                """{"source":"other-line","error_code":"source_offline","error":"该线路已下线"}""",
+            ),
+            requestedSource = "88z_d9b6765d5c5b7902",
+        )
+
+        assertEquals(LiveStreamRefresh.SourceMismatch, mismatch)
+    }
+
+    @Test
     fun `relay carries a dynamic source referer`() {
         val relay = LiveRepository.relayUrl(
             "https://api.example.test",
