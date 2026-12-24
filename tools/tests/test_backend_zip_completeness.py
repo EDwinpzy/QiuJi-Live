@@ -1,4 +1,6 @@
 import ast
+import hashlib
+import shutil
 import importlib.util
 import json
 import sys
@@ -117,6 +119,29 @@ class BackendZipCompletenessTests(unittest.TestCase):
             "/android/app/src/main/assets/backend/python-backend.zip"
         ))
         self.assertFalse(hasattr(module, "MOBILE_ZIP"))
+
+    def test_backend_archive_is_independent_of_source_line_endings(self):
+        builder = _load_module("bbz_lf", TOOLS / "build_backend_zip.py")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lf_src = root / "lf"
+            crlf_src = root / "crlf"
+            lf_src.mkdir()
+            crlf_src.mkdir()
+            for name in builder.REPL:
+                content = (SRC / name).read_bytes().replace(b"\r\n", b"\n")
+                (lf_src / name).write_bytes(content)
+                (crlf_src / name).write_bytes(content.replace(b"\n", b"\r\n"))
+            shutil.copytree(SRC / "www", lf_src / "www")
+            shutil.copytree(SRC / "www", crlf_src / "www")
+            lf_zip = root / "lf.zip"
+            crlf_zip = root / "crlf.zip"
+            builder.build_archive(lf_src, lf_zip)
+            builder.build_archive(crlf_src, crlf_zip)
+            self.assertEqual(
+                hashlib.sha256(lf_zip.read_bytes()).hexdigest(),
+                hashlib.sha256(crlf_zip.read_bytes()).hexdigest(),
+            )
 
 
 if __name__ == "__main__":
