@@ -270,14 +270,21 @@ class PlayerViewModel(
             val state = _ui.value
             if (state.fatalMsg == null || !state.isLive) return@launch
             val next = nextUntriedSource()
-            if (PlaybackSessionPolicy.liveAutoRetryAction(next != null) ==
-                PlaybackSessionPolicy.LiveAutoRetryAction.SWITCH_EXISTING
-            ) {
-                OtvLog.i("直播自动重试：复用现有线路 line=${checkNotNull(next)}")
-                _ui.value = state.copy(fatalMsg = null)
-                markAutoSwitch(checkNotNull(next))
-                startSession(checkNotNull(next), reuseResolvedUrl = true)
-                return@launch
+            when (PlaybackSessionPolicy.liveAutoRetryAction(hasEngine(), state.lines.isNotEmpty(), next != null)) {
+                PlaybackSessionPolicy.LiveAutoRetryAction.BOOT -> {
+                    OtvLog.i("直播自动重试：重新初始化播放会话")
+                    boot(fresh = true)
+                    return@launch
+                }
+                PlaybackSessionPolicy.LiveAutoRetryAction.SWITCH_EXISTING -> {
+                    checkNotNull(next)
+                    OtvLog.i("直播自动重试：复用现有线路 line=$next")
+                    _ui.value = state.copy(fatalMsg = null)
+                    markAutoSwitch(next)
+                    startSession(next, reuseResolvedUrl = true)
+                    return@launch
+                }
+                PlaybackSessionPolicy.LiveAutoRetryAction.RESCAN -> Unit
             }
             OtvLog.i("直播自动重试：现有线路已全部尝试，重新扫描并保留可用线路")
             automaticScanMatches += matchId
@@ -301,10 +308,10 @@ class PlayerViewModel(
             val refreshed = _ui.value
             val candidate = added.firstOrNull()?.let { liveSrcs.indexOf(it.source) }
                 ?: run {
-                    // Every retained line was already spent. The complete scan refreshed their
-                    // URLs, so make them eligible again without discarding the list.
-                    triedLines.clear()
-                    nextUntriedSource()
+                    PlaybackSessionPolicy.refreshedRetryLine(
+                        liveSrcs, discovery.sources.filter { it.playbackUrl.isNotBlank() }.map { it.source }.toSet(),
+                        refreshed.activeLine,
+                    )?.also { triedLines.clear() }
                 }
             if (candidate == null) {
                 stopForFatal()
@@ -1782,6 +1789,7 @@ private fun onLineFail(reason: String) {
 // ---------- 用户操作 ----------
 
     fun retry() {
+    liveAutoRetryJob?.cancel()
     cancelStallRecovery()
     cancelSourceReplacement()
     recoveryAttempt = 0
