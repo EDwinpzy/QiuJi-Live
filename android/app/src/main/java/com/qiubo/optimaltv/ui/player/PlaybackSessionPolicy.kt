@@ -3,7 +3,7 @@ package com.qiubo.optimaltv.ui.player
 /** Pure guards for asynchronous playback work that may finish after a line or engine changes. */
 internal object PlaybackSessionPolicy {
     enum class LiveEndAction { RESTART_CURRENT, SWITCH_SOURCE, STOP }
-    enum class LiveAutoRetryAction { SWITCH_EXISTING, RESCAN }
+    enum class LiveAutoRetryAction { BOOT, SWITCH_EXISTING, RESCAN }
     enum class LiveSourceRefreshAction { KEEP_CURRENT, REPLACE_SOURCE, WAIT_FOR_REPLACEMENT }
     enum class ReplacementCandidateAction { SWITCH, TRY_NEXT, RESCAN, KEEP_CURRENT }
 
@@ -57,8 +57,15 @@ internal object PlaybackSessionPolicy {
         !(ready && playing && (positionAdvanced || renderedFramesAdvanced))
 
     /** Fatal retries spend already resolved lines before paying for another source scan. */
-    fun liveAutoRetryAction(hasUntriedLine: Boolean): LiveAutoRetryAction =
-        if (hasUntriedLine) LiveAutoRetryAction.SWITCH_EXISTING else LiveAutoRetryAction.RESCAN
+    fun liveAutoRetryAction(hasEngine: Boolean, hasLines: Boolean, hasUntriedLine: Boolean): LiveAutoRetryAction = when {
+        !hasEngine || !hasLines -> LiveAutoRetryAction.BOOT
+        hasUntriedLine -> LiveAutoRetryAction.SWITCH_EXISTING
+        else -> LiveAutoRetryAction.RESCAN
+    }
+
+    fun refreshedRetryLine(sourceIds: List<String>, refreshed: Set<String>, activeLine: Int): Int? =
+        sourceIds.indices.firstOrNull { it != activeLine && sourceIds[it] in refreshed }
+            ?: activeLine.takeIf { sourceIds.getOrNull(it) in refreshed }
 
     fun nextUntriedLine(lineCount: Int, activeLine: Int, triedLines: Set<Int>): Int? =
         (0 until lineCount).firstOrNull { it != activeLine && it !in triedLines }

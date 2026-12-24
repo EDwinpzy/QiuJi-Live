@@ -116,14 +116,31 @@ class PlaybackSessionPolicyTest {
     fun `fatal retry uses an existing untried line before rescanning`() {
         assertEquals(
             PlaybackSessionPolicy.LiveAutoRetryAction.SWITCH_EXISTING,
-            PlaybackSessionPolicy.liveAutoRetryAction(hasUntriedLine = true),
+            PlaybackSessionPolicy.liveAutoRetryAction(true, true, hasUntriedLine = true),
         )
         assertEquals(
             PlaybackSessionPolicy.LiveAutoRetryAction.RESCAN,
-            PlaybackSessionPolicy.liveAutoRetryAction(hasUntriedLine = false),
+            PlaybackSessionPolicy.liveAutoRetryAction(true, true, hasUntriedLine = false),
         )
         assertEquals(2, PlaybackSessionPolicy.nextUntriedLine(4, 1, setOf(0, 1, 3)))
         assertEquals(null, PlaybackSessionPolicy.nextUntriedLine(3, 1, setOf(0, 1, 2)))
+    }
+
+    @Test
+    fun retryBootsWhenInitialDiscoveryOrEngineCreationFailed() {
+        val boot = PlaybackSessionPolicy.LiveAutoRetryAction.BOOT
+        assertEquals(boot, PlaybackSessionPolicy.liveAutoRetryAction(false, false, false))
+        assertEquals(boot, PlaybackSessionPolicy.liveAutoRetryAction(false, true, true))
+        assertEquals(boot, PlaybackSessionPolicy.liveAutoRetryAction(true, false, false))
+    }
+
+    @Test
+    fun retryUsesOnlyFreshRoutesAndAllowsTheSoleRecoveredLine() {
+        val routes = listOf("old", "active", "alternate")
+        assertEquals(0, PlaybackSessionPolicy.refreshedRetryLine(listOf("only"), setOf("only"), 0))
+        assertEquals(1, PlaybackSessionPolicy.refreshedRetryLine(routes, setOf("active"), 1))
+        assertEquals(2, PlaybackSessionPolicy.refreshedRetryLine(routes, setOf("active", "alternate"), 1))
+        assertEquals(null, PlaybackSessionPolicy.refreshedRetryLine(routes, emptySet(), 1))
     }
 
     @Test
