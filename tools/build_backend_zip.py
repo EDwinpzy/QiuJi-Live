@@ -85,7 +85,8 @@ def build_archive(source_dir: Path, output_zip: Path) -> tuple[str, ...]:
         staged_zip = build_root / output_zip.name
         with zipfile.ZipFile(staged_zip, "w", zipfile.ZIP_DEFLATED) as archive:
             for name in REPL:
-                write_entry(archive, name, (source_dir / name).read_bytes())
+                runtime_bytes = (source_dir / name).read_bytes().replace(b"\r\n", b"\n")
+                write_entry(archive, name, runtime_bytes)
             for name, path in zip(result.copied_files, static_paths):
                 write_entry(archive, NATIVE_ASSET_PREFIX + name.removeprefix("assets/"), path.read_bytes())
             write_entry(archive, NATIVE_MANIFEST, manifest_path.read_bytes())
