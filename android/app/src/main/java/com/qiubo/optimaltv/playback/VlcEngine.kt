@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.TextureView
 import android.view.View
 import com.qiubo.optimaltv.OtvLog
+import com.qiubo.optimaltv.data.prefs.AspectMode
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -65,6 +66,8 @@ class VlcEngine(context: Context) : MediaEngine {
     private val voutWindowSizeLock = Any()
     private var lastSizedVout: IVLCVout? = null
     private var lastVoutWindowSize = 0L
+    private var renderSize: VlcRenderSize? = null
+    private var videoAspect: AspectMode? = null
 
     /** Queue every native-player operation on one worker. Once release starts, queued playback
      * work is skipped; a callback arriving after shutdown is harmless. */
@@ -107,6 +110,10 @@ class VlcEngine(context: Context) : MediaEngine {
         enqueueVlcOp {
             if (activeVout === vout && voutAttached) {
                 runCatching { vout.setWindowSize(size.widthPx, size.heightPx) }
+                    .onSuccess {
+                        renderSize = size
+                        applyVideoAspect()
+                    }
                     .onFailure {
                         synchronized(voutWindowSizeLock) {
                             if (lastSizedVout === vout && lastVoutWindowSize == packed) {
@@ -181,6 +188,7 @@ class VlcEngine(context: Context) : MediaEngine {
             MediaPlayer.Event.Vout -> {
                 _ui.value = _ui.value.copy(firstFrameRendered = true)
                 OtvLog.i("vlc vout established（视频输出建立）")
+                enqueueVlcOp { applyVideoAspect() }
             }
             MediaPlayer.Event.Paused -> _ui.value = _ui.value.copy(isPlaying = false)
             MediaPlayer.Event.EncounteredError -> {
@@ -331,6 +339,38 @@ class VlcEngine(context: Context) : MediaEngine {
             runCatching { player?.setRate(v) }
             _ui.value = _ui.value.copy(speed = v)
         }
+    }
+
+    internal fun setVideoAspect(mode: AspectMode) {
+        enqueueVlcOp {
+            if ((videoAspect ?: AspectMode.FIT) == mode) return@enqueueVlcOp
+            videoAspect = mode
+            applyVideoAspect()
+        }
+    }
+
+    private fun applyVideoAspect() {
+        val mode = videoAspect ?: return
+        val current = player ?: return
+        val aspectRatio = mode.label.takeIf { mode.ratio != null }
+        runCatching {
+            val scale = if (mode == AspectMode.ZOOM) {
+                val size = renderSize ?: return
+                val track = current.currentVideoTrack ?: return
+                if (track.width <= 0 || track.height <= 0) return
+                val pixelRatio = if (track.sarNum > 0 && track.sarDen > 0) {
+                    track.sarNum.toFloat() / track.sarDen
+                } else {
+                    1f
+                }
+                val videoWidth = track.width * pixelRatio
+                maxOf(size.widthPx / videoWidth, size.heightPx.toFloat() / track.height)
+            } else {
+                0f
+            }
+            if (current.aspectRatio.orEmpty() != aspectRatio.orEmpty()) current.aspectRatio = aspectRatio
+            if (current.scale != scale) current.scale = scale
+        }.onFailure { OtvLog.w("vlc apply video aspect failed: ${it.javaClass.simpleName}") }
     }
 
     override fun release() {

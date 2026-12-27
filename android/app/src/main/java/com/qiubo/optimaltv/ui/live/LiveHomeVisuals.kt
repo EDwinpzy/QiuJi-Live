@@ -488,6 +488,12 @@ private fun LeagueFilterRail(
     modifier: Modifier = Modifier,
 ) {
     val rowState = rememberLazyListState()
+    LaunchedEffect(selected) {
+        val index = LEAGUE_FILTERS.indexOfFirst { it.first == selected }
+        if (index >= 0 && rowState.layoutInfo.visibleItemsInfo.none { it.index == index }) {
+            rowState.scrollToItem(index)
+        }
+    }
     val rowScroll = remember(rowState) { lazyNavContainer(rowState) }
     ProvideNavScrolls(horizontal = rowScroll) {
         LazyRow(

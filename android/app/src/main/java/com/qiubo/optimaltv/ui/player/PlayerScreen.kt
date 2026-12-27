@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,10 +94,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import com.qiubo.optimaltv.Graph
+import com.qiubo.optimaltv.data.prefs.AspectMode
 import com.qiubo.optimaltv.playback.EnginePlayState
+import com.qiubo.optimaltv.playback.VlcEngine
 import com.qiubo.optimaltv.ui.components.AppleLoading
 import com.qiubo.optimaltv.ui.components.InitialFocusEffect
 import com.qiubo.optimaltv.ui.components.OtvHint
@@ -104,6 +109,7 @@ import com.qiubo.optimaltv.ui.components.ProvideNavScrolls
 import com.qiubo.optimaltv.ui.components.dpadFocusable
 import com.qiubo.optimaltv.ui.components.navSink
 import com.qiubo.optimaltv.ui.components.scrollNavContainer
+import com.qiubo.optimaltv.ui.live.LEAGUE_FILTERS
 import com.qiubo.optimaltv.ui.components.NAV_DOWN
 import com.qiubo.optimaltv.ui.components.NAV_LEFT
 import com.qiubo.optimaltv.ui.components.NAV_RIGHT
@@ -112,6 +118,9 @@ import com.qiubo.optimaltv.ui.theme.OtvColors
 import com.qiubo.optimaltv.ui.theme.rememberUiScale
 import com.qiubo.optimaltv.ui.theme.sxs
 import com.qiubo.optimaltv.ui.theme.sx
+import com.qiubo.optimaltv.voice.ForegroundVoiceCommand
+import com.qiubo.optimaltv.voice.PENDING_VOICE_LEAGUE
+import com.qiubo.optimaltv.voice.ReceiveForegroundVoiceCommands
 import java.net.URLDecoder
 import kotlinx.coroutines.launch
 
@@ -124,6 +133,7 @@ import kotlinx.coroutines.launch
  * - KEEP_SCREEN_ON / 断点续播 / 看门狗换线（VM 承担）
  */
 @Composable
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 fun PlayerScreen(nav: NavController, matchIdArg: String) {
     val matchId = URLDecoder.decode(matchIdArg, "UTF-8")
     val vm: PlayerViewModel = viewModel(
@@ -157,6 +167,17 @@ fun PlayerScreen(nav: NavController, matchIdArg: String) {
     }
     val backHint = remember { mutableStateOf<String?>(null) }
     var lastBackAt by remember { mutableLongStateOf(0L) }
+    var aspect by rememberSaveable(matchId) { mutableStateOf(AspectMode.FIT) }
+    var voiceHint by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(ui.engineEpoch, aspect) {
+        if (vm.hasEngine()) (vm.engine as? VlcEngine)?.setVideoAspect(aspect)
+    }
+    LaunchedEffect(voiceHint) {
+        if (voiceHint != null) {
+            kotlinx.coroutines.delay(2_500)
+            voiceHint = null
+        }
+    }
     LaunchedEffect(backHint.value) {
         if (backHint.value != null) {
             kotlinx.coroutines.delay(2_500)
@@ -177,6 +198,35 @@ fun PlayerScreen(nav: NavController, matchIdArg: String) {
             }
         }
     }
+
+    fun changeAspect(next: AspectMode): Boolean {
+        if (!vm.hasEngine()) return false
+        aspect = next
+        voiceHint = "画面比例：${next.label}"
+        return true
+    }
+
+    ReceiveForegroundVoiceCommands { command ->
+        when (command) {
+            ForegroundVoiceCommand.NextSource -> vm.switchToNextAvailableLine()
+            ForegroundVoiceCommand.Reconnect -> vm.reconnectFromVoice()
+            ForegroundVoiceCommand.ReturnSchedule -> nav.popBackStack("live", false)
+            ForegroundVoiceCommand.CycleAspect ->
+                changeAspect(AspectMode.of((aspect.ordinal + 1) % AspectMode.entries.size))
+            is ForegroundVoiceCommand.SetAspect -> changeAspect(command.mode)
+            is ForegroundVoiceCommand.FilterLeague -> {
+                if (LEAGUE_FILTERS.none { it.first == command.key }) {
+                    false
+                } else {
+                    val scheduleState = nav.getBackStackEntry("live").savedStateHandle
+                    nav.popBackStack("live", false).also { returned ->
+                        if (returned) scheduleState[PENDING_VOICE_LEAGUE] = command.key
+                    }
+                }
+            }
+        }
+    }
+
     val rootFocus = remember { FocusRequester() }
     // 播放页没有顶部标签或菜单，进入页面后立即把焦点交给画面根宿，
     // 让第一次上下左右/OK 就能被遥控器处理，不依赖用户先按第二次键触发自愈。
@@ -216,7 +266,18 @@ fun PlayerScreen(nav: NavController, matchIdArg: String) {
                         (renderView.parent as? android.view.ViewGroup)?.removeView(renderView)
                         renderView
                     },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.align(Alignment.Center).then(
+                        aspect.ratio?.let { Modifier.aspectRatio(it) } ?: Modifier.fillMaxSize(),
+                    ),
+                    update = { renderView ->
+                        if (renderView is PlayerView) {
+                            renderView.resizeMode = when (aspect) {
+                                AspectMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                AspectMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                else -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                            }
+                        }
+                    },
                 )
             }
         }
@@ -229,7 +290,7 @@ fun PlayerScreen(nav: NavController, matchIdArg: String) {
         ui.fatalMsg?.let { LivePlaybackFailureHint(it, Modifier.align(Alignment.TopCenter)) }
         LiveSourcePicker(ui, vm, Modifier.align(Alignment.BottomCenter), onTick = { tick++ }, rootFocus = rootFocus)
         BackHandler { onBackPressed() }
-        OtvHint(backHint.value)
+        OtvHint(backHint.value ?: voiceHint)
     }
 }
 

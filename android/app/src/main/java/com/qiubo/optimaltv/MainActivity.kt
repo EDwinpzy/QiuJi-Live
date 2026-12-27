@@ -357,7 +357,7 @@ private fun AppRoot() {
             popEnterTransition = { androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(240)) },
             popExitTransition = { androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120)) },
         ) {
-            composable("live") { LiveScreen(nav) }
+            composable("live") { entry -> LiveScreen(nav, entry.savedStateHandle) }
 
         composable(
             route = "player/{matchId}",

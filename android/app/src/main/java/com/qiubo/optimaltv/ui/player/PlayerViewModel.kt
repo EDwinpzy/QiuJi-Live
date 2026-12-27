@@ -1788,6 +1788,23 @@ private fun onLineFail(reason: String) {
 }
 // ---------- 用户操作 ----------
 
+    internal fun switchToNextAvailableLine(): Boolean {
+        val state = _ui.value
+        if (!hasEngine() || state.sourceResolving) return false
+        val lineCount = state.lines.size
+        val next = (1 until lineCount).firstNotNullOfOrNull { offset ->
+            ((state.activeLine + offset) % lineCount).takeUnless { it in offlineLines }
+        } ?: return false
+        switchLine(next)
+        return true
+    }
+
+    internal fun reconnectFromVoice(): Boolean {
+        if (_ui.value.sourceResolving) return false
+        retry()
+        return true
+    }
+
     fun retry() {
     liveAutoRetryJob?.cancel()
     cancelStallRecovery()

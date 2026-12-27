@@ -95,6 +95,8 @@ class LiveMatchVisibilityTest {
             listOf(championsLeague, europaLeague),
             visibleLiveScheduleMatches(all, "euro"),
         )
+        assertEquals(listOf(championsLeague), visibleLiveScheduleMatches(all, "欧冠"))
+        assertEquals(listOf(europaLeague), visibleLiveScheduleMatches(all, "欧联"))
         assertEquals(listOf(national), visibleLiveScheduleMatches(all, "national"))
     }
 

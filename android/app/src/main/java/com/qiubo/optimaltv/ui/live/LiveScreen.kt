@@ -52,6 +52,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -75,6 +76,9 @@ import com.qiubo.optimaltv.ui.theme.OtvColors
 import com.qiubo.optimaltv.ui.theme.rememberUiScale
 import com.qiubo.optimaltv.ui.theme.sx
 import com.qiubo.optimaltv.ui.theme.sxs
+import com.qiubo.optimaltv.voice.ForegroundVoiceCommand
+import com.qiubo.optimaltv.voice.PENDING_VOICE_LEAGUE
+import com.qiubo.optimaltv.voice.ReceiveForegroundVoiceCommands
 import com.qiubo.optimaltv.voice.VoiceMatchRequestBus
 import com.qiubo.optimaltv.voice.VoiceMatchSelector
 import kotlinx.coroutines.delay
@@ -280,7 +284,11 @@ internal fun groupLiveMatches(
 }
 
 @Composable
-fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
+fun LiveScreen(
+    nav: NavController,
+    scheduleState: SavedStateHandle,
+    vm: LiveViewModel = viewModel(),
+) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val voiceRequest by VoiceMatchRequestBus.pending.collectAsState()
     val refreshEpoch by com.qiubo.optimaltv.lifecycle.AppLifecycleManager.refreshEpoch.collectAsStateWithLifecycle()
@@ -305,6 +313,9 @@ fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
     val filterFocusRequesters = remember {
         LEAGUE_FILTERS.associate { (key, _) -> key to FocusRequester() }
     }
+    val pendingVoiceLeague by remember(scheduleState) {
+        scheduleState.getStateFlow<String?>(PENDING_VOICE_LEAGUE, null)
+    }.collectAsStateWithLifecycle()
     val backScope = androidx.compose.runtime.rememberCoroutineScope()
     var heroFocused by remember { mutableStateOf(false) }
     val retryFocus = remember { FocusRequester() }
@@ -388,6 +399,34 @@ fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
         if (hint != null) {
             delay(2500)
             hint = null
+        }
+    }
+
+    fun selectVoiceLeague(key: String): Boolean {
+        val label = LEAGUE_FILTERS.firstOrNull { it.first == key }?.second ?: return false
+        leagueFilter = key
+        restoredFocus = true
+        hint = "赛程：$label"
+        if (ui.matches.isNotEmpty()) {
+            backScope.launch {
+                listState.scrollToItem(0)
+                focusLeagueFilters()
+            }
+        }
+        return true
+    }
+
+    LaunchedEffect(pendingVoiceLeague) {
+        val key = pendingVoiceLeague ?: return@LaunchedEffect
+        scheduleState[PENDING_VOICE_LEAGUE] = null
+        selectVoiceLeague(key)
+    }
+
+    ReceiveForegroundVoiceCommands { command ->
+        when (command) {
+            is ForegroundVoiceCommand.FilterLeague -> selectVoiceLeague(command.key)
+            ForegroundVoiceCommand.ReturnSchedule -> true
+            else -> false
         }
     }
 
@@ -538,7 +577,7 @@ fun LiveScreen(nav: NavController, vm: LiveViewModel = viewModel()) {
             else -> {
                 HomeBackdrop()
                 // 数据就绪后找回上次聚焦的比赛卡；找不回则落到首屏主操作。
-                LaunchedEffect(ui.matches) {
+                LaunchedEffect(ui.matches, leagueFilter) {
                     val key = returnKey ?: return@LaunchedEffect
                     if (restoredFocus || ui.matches.isEmpty()) return@LaunchedEffect
                     restoredFocus = true
@@ -999,6 +1038,8 @@ val LEAGUE_FILTERS = listOf(
     "德甲" to "德甲",
     "法甲" to "法甲",
     "euro" to "欧战",
+    "欧冠" to "欧冠",
+    "欧联" to "欧联",
     "national" to "国家队",
 )
 
@@ -1010,6 +1051,8 @@ fun matchLeagueFilter(match: MatchItem, key: String): Boolean = when (key) {
     "all" -> true
     "important" -> ImportantTeamPolicy.isImportant(match)
     "euro" -> EURO_RE.containsMatchIn(match.league)
+    "欧冠" -> match.league.contains("欧冠") || match.league.contains("欧洲冠军联赛")
+    "欧联" -> match.league.contains("欧联") || match.league.contains("欧罗巴")
     "national" -> NATIONAL_RE.containsMatchIn(match.league)
     else -> match.league.contains(key)
 }
