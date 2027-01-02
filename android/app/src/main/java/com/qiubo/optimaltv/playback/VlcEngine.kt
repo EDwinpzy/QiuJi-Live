@@ -306,6 +306,8 @@ class VlcEngine(context: Context) : MediaEngine {
         prepare(PrepareRequest(url))
     }
 
+    override fun rebufferCount(): Int = rebufferCount
+
     override fun seekToLiveEdge() {
         // 直播卡顿追边：VLC 对 HLS 直播重开即从直播边缘起播
         OtvLog.w("vlc 追直播边缘（重开当前源）")

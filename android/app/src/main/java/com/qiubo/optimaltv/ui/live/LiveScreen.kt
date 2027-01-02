@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -51,9 +52,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
@@ -82,10 +86,12 @@ import com.qiubo.optimaltv.voice.ReceiveForegroundVoiceCommands
 import com.qiubo.optimaltv.voice.VoiceMatchRequestBus
 import com.qiubo.optimaltv.voice.VoiceMatchSelector
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -100,6 +106,8 @@ data class LiveUiState(
     val leagues: List<String> = emptyList(),
     val refreshFinished: Boolean = false,
     val freshData: Boolean = false,
+    val refreshSeq: Long = 0L,
+    val lastRefreshOk: Boolean = false,
 )
 
 internal fun snapshotFallbackState(current: LiveUiState, snapshot: List<MatchItem>): LiveUiState? {
@@ -121,6 +129,90 @@ internal fun liveMatchFailureState(current: LiveUiState, message: String): LiveU
 
 internal fun liveRefreshDue(lastAttemptAt: Long, now: Long): Boolean =
     lastAttemptAt <= 0L || now - lastAttemptAt >= 9_500L
+
+internal data class LiveCardPosition(
+    val verticalIndex: Int,
+    val inFirstGroupRow: Boolean,
+    val horizontalIndex: Int,
+)
+
+/**
+ * 计算 LazyColumn 中比赛卡片所在 item 的精确索引，供返回焦点恢复先滚动再聚焦。
+ * 与下方 LazyColumn 结构严格一致：hero(0) + 每组（日期头 + row-$date-h 占位 + 内容行） + bottom-pad。
+ * 仅 groups 首项（今日，isFirstGroup=true）使用单个 LazyRow item，其余非空组按 4 列逐行分 item。
+ */
+internal fun liveCardPosition(
+    groups: Map<String, List<MatchItem>>,
+    matchId: String,
+): LiveCardPosition? {
+    var index = 1 // hero
+    groups.entries.forEachIndexed { groupIndex, (_, matches) ->
+        index += 2 // date-$date 头 + row-$date-h 占位
+        if (matches.isNotEmpty()) {
+            if (groupIndex == 0) {
+                val horizontal = matches.indexOfFirst { it.matchId == matchId }
+                if (horizontal >= 0) {
+                    return LiveCardPosition(index, inFirstGroupRow = true, horizontalIndex = horizontal)
+                }
+                index += 1
+            } else {
+                for (row in matches.chunked(TvLiveLayout.Columns)) {
+                    if (row.any { it.matchId == matchId }) {
+                        return LiveCardPosition(index, inFirstGroupRow = false, horizontalIndex = 0)
+                    }
+                    index++
+                }
+            }
+        }
+    }
+    return null
+}
+
+internal sealed interface VoiceScheduleResolution {
+    data class Open(val match: MatchItem) : VoiceScheduleResolution
+    data class Message(
+        val hint: String,
+        val heroMatchId: String? = null,
+        val scrollToTop: Boolean = false,
+    ) : VoiceScheduleResolution
+}
+
+/** 语音赛程确认是否已到终态：非空列表或真实空列表等待 refreshFinished；明确报错且停止 loading 即可判定失败。 */
+internal fun voiceScheduleSettled(state: LiveUiState): Boolean = when {
+    state.matches.isNotEmpty() -> state.refreshFinished
+    state.error != null -> !state.loading || state.refreshFinished
+    else -> state.refreshFinished
+}
+
+/** 赛程页语音请求在刷新就绪（或超时）后的终态判定，与历史提示文案和 consume 契约保持一致。 */
+internal fun voiceScheduleResolution(
+    state: LiveUiState?,
+    query: String,
+): VoiceScheduleResolution {
+    if (state == null) return VoiceScheduleResolution.Message("确认赛程超时，请稍后重试")
+    if (state.error != null && state.matches.isEmpty()) {
+        return VoiceScheduleResolution.Message("赛程加载失败，无法打开${query}的直播")
+    }
+    if (state.matches.isEmpty()) {
+        return VoiceScheduleResolution.Message("当前暂无赛程，无法打开${query}的直播")
+    }
+    if (!state.freshData || !state.lastRefreshOk) {
+        return VoiceScheduleResolution.Message("赛程刷新失败，无法确认${query}是否正在直播")
+    }
+    val match = VoiceMatchSelector.select(state.matches, query)
+        ?: return VoiceScheduleResolution.Message("未找到${query}的比赛")
+    return if (match.isLive && !match.isFinished && !match.isClockHeld) {
+        VoiceScheduleResolution.Open(match)
+    } else {
+        VoiceScheduleResolution.Message(
+            "${match.home} vs ${match.away}${match.displayStatus}，暂无可打开的直播画面",
+            heroMatchId = match.matchId,
+            scrollToTop = true,
+        )
+    }
+}
+
+private const val VOICE_CONFIRM_TIMEOUT_MS = 20_000L
 
 class LiveViewModel : ViewModel() {
     private val _ui = MutableStateFlow(LiveUiState())
@@ -171,18 +263,35 @@ class LiveViewModel : ViewModel() {
                     leagues = leagues,
                     refreshFinished = true,
                     freshData = true,
+                    refreshSeq = _ui.value.refreshSeq + 1,
+                    lastRefreshOk = true,
                 )
                 // New server data should be projected once on the next tick.
                 lastProjectedMinute = Long.MIN_VALUE
             } catch (e: Exception) {
                 com.qiubo.optimaltv.OtvLog.e("matches 加载失败: ${e.message}")
                 // 初次请求即使由静默轮询触发，空页面也要结束 loading 并显示错误；已有数据则保留。
-                _ui.value = liveMatchFailureState(_ui.value, e.message ?: "加载失败")
+                val failed = liveMatchFailureState(_ui.value, e.message ?: "加载失败")
+                _ui.value = failed.copy(refreshSeq = failed.refreshSeq + 1, lastRefreshOk = false)
             } finally {
                 lastRefreshAttemptAt = System.currentTimeMillis()
                 refreshing = false
             }
         }
+    }
+
+    /**
+     * 语音切台确认前确保有一轮最新请求落地：返回需要等待的新 refreshSeq 目标。
+     * 已在刷新或数据不新鲜/刚失败时，等下一次刷新完成；刚刷新成功过则直接用当前状态。
+     */
+    fun refreshSeqForVoiceConfirm(): Long {
+        val current = _ui.value
+        if (refreshing) return current.refreshSeq + 1
+        val freshEnough = current.refreshFinished && current.lastRefreshOk &&
+            System.currentTimeMillis() - lastRefreshAttemptAt < 5_000L
+        if (freshEnough) return current.refreshSeq
+        refresh(silent = true, fresh = false, forceLocal = true)
+        return _ui.value.refreshSeq + 1
     }
 
     /** 前台每 10 秒静默刷新；后端同时按本机时间投影缓存状态，开球不再等待源站缓存。 */
@@ -304,6 +413,7 @@ fun LiveScreen(
     var restoredFocus by remember { mutableStateOf(false) }
     var initialFocusDone by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val firstGroupRowState = rememberLazyListState()
     val atTop by remember {
         derivedStateOf {
             listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
@@ -431,12 +541,17 @@ fun LiveScreen(
     }
 
     // 页面前台每 5 秒检查刷新与时钟投影；分钟级展示无需每秒重算整页数据。
-    // 成功或失败后约 10 秒再拉取，离开本页自动停止。
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(5_000)
+    // 成功或失败后约 10 秒再拉取；严格绑定 RESUMED 生命周期，进入播放页或退后台即取消。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             vm.projectClock()
             vm.refreshIfStale()
+            while (true) {
+                delay(5_000)
+                vm.projectClock()
+                vm.refreshIfStale()
+            }
         }
     }
 
@@ -466,48 +581,26 @@ fun LiveScreen(
 
     // Voice commands must land on the live picture itself. A scheduled or finished fixture is not
     // treated as a success; the user gets a status hint instead of a fake player screen.
-    LaunchedEffect(
-        voiceRequest?.id,
-        ui.loading,
-        ui.matches,
-        ui.error,
-        ui.refreshFinished,
-        ui.freshData,
-    ) {
+    LaunchedEffect(voiceRequest?.id) {
         val request = voiceRequest ?: return@LaunchedEffect
-        if (ui.loading && ui.matches.isEmpty()) return@LaunchedEffect
-        if (ui.matches.isEmpty()) {
-            if (ui.error != null && VoiceMatchRequestBus.consume(request.id)) {
-                hint = "赛程加载失败，无法打开${request.query}的直播"
-            }
-            return@LaunchedEffect
+        hint = "正在确认${request.query}的直播赛程…"
+        val targetSeq = vm.refreshSeqForVoiceConfirm()
+        val terminalState = withTimeoutOrNull(VOICE_CONFIRM_TIMEOUT_MS) {
+            vm.ui.first { state -> state.refreshSeq >= targetSeq && voiceScheduleSettled(state) }
         }
-        if (!ui.refreshFinished) {
-            hint = "正在确认${request.query}的直播赛程…"
-            return@LaunchedEffect
-        }
-        if (!ui.freshData) {
-            if (VoiceMatchRequestBus.consume(request.id)) {
-                hint = "赛程刷新失败，无法确认${request.query}是否正在直播"
-            }
-            return@LaunchedEffect
-        }
-
-        val match = VoiceMatchSelector.select(ui.matches, request.query)
         if (!VoiceMatchRequestBus.consume(request.id)) return@LaunchedEffect
-        when {
-            match == null -> hint = "未找到${request.query}的比赛"
-            match.isLive -> {
-                heroId = match.matchId
+        when (val resolution = voiceScheduleResolution(terminalState, request.query)) {
+            is VoiceScheduleResolution.Open -> {
+                heroId = resolution.match.matchId
                 com.qiubo.optimaltv.OtvLog.i(
-                    "voice-match → player ${match.home} vs ${match.away} matchId=${match.matchId}",
+                    "voice-match → player ${resolution.match.home} vs ${resolution.match.away} matchId=${resolution.match.matchId}",
                 )
-                nav.navigate("player/" + URLEncoder.encode(match.matchId, "UTF-8"))
+                nav.navigate("player/" + URLEncoder.encode(resolution.match.matchId, "UTF-8"))
             }
-            else -> {
-                heroId = match.matchId
-                listState.scrollToItem(0)
-                hint = "${match.home} vs ${match.away}${match.displayStatus}，暂无可打开的直播画面"
+            is VoiceScheduleResolution.Message -> {
+                resolution.heroMatchId?.let { heroId = it }
+                if (resolution.scrollToTop) listState.scrollToItem(0)
+                hint = resolution.hint
             }
         }
     }
@@ -577,15 +670,30 @@ fun LiveScreen(
             else -> {
                 HomeBackdrop()
                 // 数据就绪后找回上次聚焦的比赛卡；找不回则落到首屏主操作。
-                LaunchedEffect(ui.matches, leagueFilter) {
+                LaunchedEffect(returnKey, groups, leagueFilter) {
                     val key = returnKey ?: return@LaunchedEffect
                     if (restoredFocus || ui.matches.isEmpty()) return@LaunchedEffect
                     restoredFocus = true
                     // "hero" 用播放钮自带的 heroBtnFocus（registry 里没有注册该 key）
-                    val target = if (key == "hero") heroBtnFocus else cardReg.fr(key)
-                    repeat(40) {
-                        if (runCatching { target.requestFocus() }.isSuccess) return@LaunchedEffect
-                        delay(100)
+                    if (key == "hero") {
+                        repeat(6) {
+                            if (runCatching { heroBtnFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+                            delay(40)
+                        }
+                    } else {
+                        val position = liveCardPosition(groups, key)
+                        if (position != null) {
+                            listState.scrollToItem(position.verticalIndex)
+                            if (position.inFirstGroupRow) {
+                                firstGroupRowState.scrollToItem(position.horizontalIndex)
+                            }
+                            val target = cardReg.fr(key)
+                            withFrameNanos { }
+                            repeat(6) {
+                                if (runCatching { target.requestFocus() }.isSuccess) return@LaunchedEffect
+                                delay(40)
+                            }
+                        }
                     }
                     if (heroes.isNotEmpty()) runCatching { heroBtnFocus.requestFocus() }
                     else focusFirstVisibleCard()
@@ -666,11 +774,10 @@ fun LiveScreen(
                         if (ms.isNotEmpty() && isFirstGroup) {
                             // 首页今日赛程固定单行；更多比赛通过横向移动查看，不再露出第二行残卡。
                             item(key = "row-$date") {
-                                val rowState = rememberLazyListState()
-                                val rowScroll = remember(rowState) { lazyNavContainer(rowState) }
+                                val rowScroll = remember(firstGroupRowState) { lazyNavContainer(firstGroupRowState) }
                                 ProvideNavScrolls(horizontal = rowScroll) {
                                     LazyRow(
-                                        state = rowState,
+                                        state = firstGroupRowState,
                                         contentPadding = PaddingValues(start = TvLiveLayout.HorizontalInset.sx(s)),
                                         horizontalArrangement = Arrangement.spacedBy(TvLiveLayout.CardGap.sx(s)),
                                         modifier = Modifier
@@ -697,7 +804,9 @@ fun LiveScreen(
                                             .padding(horizontal = TvLiveLayout.HorizontalInset.sx(s)),
                                     ) {
                                         rowMs.forEach { m ->
-                                            HomeMatchCard(m, s, stableOnPlay, cardReg = cardReg)
+                                            androidx.compose.runtime.key(m.matchId) {
+                                                HomeMatchCard(m, s, stableOnPlay, cardReg = cardReg)
+                                            }
                                         }
                                     }
                                 }

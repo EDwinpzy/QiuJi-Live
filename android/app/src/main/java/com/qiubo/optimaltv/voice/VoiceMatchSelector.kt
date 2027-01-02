@@ -77,3 +77,48 @@ object VoiceMatchSelector {
         }.format(Date(cal.timeInMillis))
     }
 }
+
+sealed interface VoiceMatchNavDecision {
+    data object HandledBySchedule : VoiceMatchNavDecision
+    data class KeepCurrent(val match: MatchItem) : VoiceMatchNavDecision
+    data class OpenLive(val match: MatchItem) : VoiceMatchNavDecision
+    data class RejectKeepCurrent(val message: String) : VoiceMatchNavDecision
+    data object FallbackToSchedule : VoiceMatchNavDecision
+}
+
+/** 非赛程页收到语音切台时的预检决策：只在目标确认直播中才直接切台，播放中遇到不可播目标保持当前画面并提示。 */
+object VoiceMatchNavigationPolicy {
+    fun decide(
+        currentMatchId: String?,
+        matches: List<MatchItem>?,
+        query: String,
+        currentRouteIsSchedule: Boolean,
+    ): VoiceMatchNavDecision {
+        if (currentRouteIsSchedule) return VoiceMatchNavDecision.HandledBySchedule
+        val playing = !currentMatchId.isNullOrBlank()
+        val list = matches
+        if (list.isNullOrEmpty()) {
+            return if (playing) VoiceMatchNavDecision.RejectKeepCurrent("赛程确认失败，继续播放当前比赛")
+            else VoiceMatchNavDecision.FallbackToSchedule
+        }
+        val target = VoiceMatchSelector.select(list, query)
+        if (target == null) {
+            return if (playing) VoiceMatchNavDecision.RejectKeepCurrent("未找到${query}的比赛，继续播放当前比赛")
+            else VoiceMatchNavDecision.FallbackToSchedule
+        }
+        if (!target.isLive || target.isFinished || target.isClockHeld) {
+            return if (playing) {
+                VoiceMatchNavDecision.RejectKeepCurrent(
+                    "${target.home} vs ${target.away}${target.displayStatus}，继续播放当前比赛",
+                )
+            } else {
+                VoiceMatchNavDecision.FallbackToSchedule
+            }
+        }
+        return if (target.matchId == currentMatchId) {
+            VoiceMatchNavDecision.KeepCurrent(target)
+        } else {
+            VoiceMatchNavDecision.OpenLive(target)
+        }
+    }
+}

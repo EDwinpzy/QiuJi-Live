@@ -7,6 +7,11 @@ import org.junit.Test
 
 class PlaybackSessionPolicyTest {
     @Test
+    fun `automatic source scan stability gate is twelve seconds`() {
+        assertEquals(12_000L, PlaybackSessionPolicy.AUTOMATIC_SOURCE_SCAN_STABLE_MS)
+    }
+
+    @Test
     fun repeatedEndUsesRemainingLinesWithoutLooping() {
         assertEquals(PlaybackSessionPolicy.LiveEndAction.RESTART_CURRENT,
             PlaybackSessionPolicy.actionAfterLiveEnd(0, true))
@@ -287,5 +292,107 @@ class PlaybackSessionPolicyTest {
                 replacementInFlight = true,
             ),
         )
+    }
+
+    @Test
+    fun `backup preparation prefers untried complete resolved then untried source then first available`() {
+        assertEquals(
+            3,
+            PlaybackSessionPolicy.backupPreparationCandidate(
+                lineCount = 6,
+                activeLine = 0,
+                offlineLines = setOf(1),
+                completeResolvedLines = setOf(3, 5),
+                triedLines = setOf(1, 5),
+                untriedSource = 2,
+            ),
+        )
+        assertEquals(
+            2,
+            PlaybackSessionPolicy.backupPreparationCandidate(
+                lineCount = 6,
+                activeLine = 0,
+                offlineLines = setOf(1),
+                completeResolvedLines = setOf(1, 5),
+                triedLines = setOf(5),
+                untriedSource = 2,
+            ),
+        )
+        assertEquals(
+            4,
+            PlaybackSessionPolicy.backupPreparationCandidate(
+                lineCount = 6,
+                activeLine = 0,
+                offlineLines = setOf(1, 2, 3, 5),
+                completeResolvedLines = emptySet(),
+                triedLines = setOf(4),
+                untriedSource = null,
+            ),
+        )
+        assertEquals(
+            null,
+            PlaybackSessionPolicy.backupPreparationCandidate(
+                lineCount = 2,
+                activeLine = 0,
+                offlineLines = setOf(1),
+                completeResolvedLines = setOf(1),
+                triedLines = emptySet(),
+                untriedSource = null,
+            ),
+        )
+        assertEquals(
+            null,
+            PlaybackSessionPolicy.backupPreparationCandidate(
+                lineCount = 1,
+                activeLine = 0,
+                offlineLines = emptySet(),
+                completeResolvedLines = setOf(0),
+                triedLines = emptySet(),
+                untriedSource = null,
+            ),
+        )
+    }
+
+    @Test
+    fun `prepared backup is reusable only for fifteen seconds in same session and origin line`() {
+        fun reusable(
+            preparedSession: Int = 7,
+            currentSession: Int = 7,
+            preparedActive: Int = 0,
+            currentActive: Int = 0,
+            preparedLine: Int = 2,
+            ageMs: Long = 14_999L,
+        ) = PlaybackSessionPolicy.canReusePreparedBackup(
+            preparedSessionGeneration = preparedSession,
+            currentSessionGeneration = currentSession,
+            preparedActiveLine = preparedActive,
+            currentActiveLine = currentActive,
+            preparedLine = preparedLine,
+            preparedAgeMs = ageMs,
+        )
+
+        assertTrue(reusable(ageMs = 0L))
+        assertTrue(reusable(ageMs = 14_999L))
+        assertFalse(reusable(ageMs = 15_000L))
+        assertFalse(reusable(ageMs = -1L))
+        assertFalse(reusable(preparedSession = 6))
+        assertFalse(reusable(preparedActive = 1, currentActive = 0))
+        assertFalse(reusable(preparedLine = 0))
+    }
+
+    @Test fun shortStallFrequencyCountsDistinctEpisodesInsideSixtySeconds() {
+        val now = 200_000L
+        val stalls = listOf(now - 75_000L, now - 50_000L, now - 30_000L)
+        assertEquals(2, PlaybackSessionPolicy.shortStallWindowCount(stalls, now))
+        assertFalse(PlaybackSessionPolicy.isChoppyPlayback(stalls, now))
+        val four = listOf(now - 50_000L, now - 30_000L, now - 15_000L, now - 3_000L)
+        assertTrue(PlaybackSessionPolicy.isChoppyPlayback(four, now))
+    }
+
+    @Test fun fixedAutoScanFiresAfterDeadlineEvenWithoutContinuousStability() {
+        assertFalse(PlaybackSessionPolicy.shouldForceAutoScanAfterDeadline(11_000L, 12_000L, true, false, false, false))
+        assertTrue(PlaybackSessionPolicy.shouldForceAutoScanAfterDeadline(12_000L, 12_000L, true, false, false, false))
+        assertFalse(PlaybackSessionPolicy.shouldForceAutoScanAfterDeadline(20_000L, 12_000L, true, true, false, false))
+        assertFalse(PlaybackSessionPolicy.shouldForceAutoScanAfterDeadline(20_000L, 12_000L, false, false, false, false))
     }
 }

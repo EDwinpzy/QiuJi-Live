@@ -1896,6 +1896,10 @@ def resolve_88zhibo_stream(match_id, src="a2", fresh=False, source_links=None):
             "referer": embed_referer,
             "error": None,
         }
+        window_hint = _get_hls_window_hint(stream_url, embed_referer)
+        if window_hint is not None:
+            payload["window_ms"] = window_hint["window_ms"]
+            payload["segment_ms"] = window_hint["segment_ms"]
         with _stream_lock:
             _trim_cache(STREAM_CACHE, STREAM_CACHE_MAX)
             STREAM_CACHE[key] = {
@@ -1962,6 +1966,33 @@ def _88z_static_source(item):
         or host == "88player.top"
         or host.endswith(".88player.top")
     )
+
+
+def _recommended_source_id(sources):
+    """按 HLS 窗口健康程度给出推荐线路 ID，不改变 sources 顺序与默认首条。"""
+    if not sources:
+        return None
+
+    def tier(window_ms):
+        try:
+            value = int(window_ms or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value >= 20000:
+            return 0
+        if 12000 <= value < 20000:
+            return 1
+        if value <= 0:
+            return 2
+        if value > 6000:
+            return 3
+        return 4
+
+    ranked = sorted(
+        enumerate(sources),
+        key=lambda pair: (tier(pair[1].get("window_ms")), pair[0]),
+    )
+    return ranked[0][1].get("source")
 
 
 def _resolve_88zhibo_streams_uncached(
@@ -2273,6 +2304,7 @@ def _resolve_88zhibo_streams_uncached(
         "name": first.get("name") if first else None,
         "referer": first.get("referer") if first else None,
         "sources": available,
+        "recommended_source": _recommended_source_id(available),
         "error": error,
         "retryable": retryable,
         "complete": scan_complete,
@@ -2384,63 +2416,249 @@ RELAY_CACHE_BYTES = 48 * 1024 * 1024  # 字节预算（2026-08-30 长测实测�
                                       # ≈ 300-450MB 常驻——app 原生堆锯齿式 +80MB/5min 的主因，
                                       # 低配目标机内存压力卡顿/杀后台风险 → 双上限裁剪）
 _relay_lock = threading.Lock()
+_relay_cond = threading.Condition(_relay_lock)
+_relay_stats = {
+    "cache_hits": 0,
+    "inflight_shared_hits": 0,
+    "prefetch_count": 0,
+    "upstream_segment_requests": 0,
+    "cache_evictions": 0,
+}
+_segment_download_inflight = {}  # cache_key -> {"kind": "prefetch"|"stream", "ts": monotonic}
+RELAY_SHARED_WAIT_TIMEOUT = 1.2
+RELAY_CACHE_MAX_ITEM_BYTES = 8 * 1024 * 1024
 
 
-def _trim_relay_bytes():
-    """RELAY_CACHE 字节预算裁剪：总量超预算时从最旧开始丢弃（须持 _relay_lock 调用）。
-    保底 8 条：预取窗口(PREFETCH_AHEAD=4)+客户端在途请求，避免把活跃分片裁掉。"""
-    total = 0
-    for v in RELAY_CACHE.values():
+def _relay_stat_inc(key, count=1):
+    with _relay_lock:
+        _relay_stats[key] = _relay_stats.get(key, 0) + count
+
+
+def _trim_relay_cache():
+    """优先淘汰非活跃清单分片；活跃分片仅在仍超预算且高于 8 条保底时淘汰。"""
+    protected = _active_cache_keys_snapshot
+
+    def entry_bytes(value):
         try:
-            total += len(v[3])
+            return len(value[3])
         except Exception:
-            pass
-    while total > RELAY_CACHE_BYTES and len(RELAY_CACHE) > 8:
-        oldest_key = None
-        oldest_ts = None
-        for k, v in RELAY_CACHE.items():
-            ts = v[0] if v else 0
-            if oldest_ts is None or ts < oldest_ts:
-                oldest_ts = ts
-                oldest_key = k
-        if oldest_key is None:
+            return 0
+
+    def total_bytes():
+        return sum(entry_bytes(v) for v in RELAY_CACHE.values())
+
+    def over_budget():
+        return len(RELAY_CACHE) > RELAY_CACHE_MAX or total_bytes() > RELAY_CACHE_BYTES
+
+    ordered = sorted(
+        RELAY_CACHE.items(),
+        key=lambda kv: (1 if kv[0] in protected else 0, kv[1][0] if kv[1] else 0),
+    )
+    removed = 0
+    for key, value in ordered:
+        if not over_budget() or len(RELAY_CACHE) <= 8:
             break
-        v = RELAY_CACHE.pop(oldest_key)
-        try:
-            total -= len(v[3])
-        except Exception:
-            pass
+        removed += entry_bytes(value)
+        RELAY_CACHE.pop(key, None)
+    _relay_stats["cache_evictions"] = _relay_stats.get("cache_evictions", 0) + (
+        1 if removed else 0)
 
 
 def _trim_relay():
     """relay 缓存统一裁剪（条目数 + 字节预算；须持 _relay_lock 调用）"""
-    _trim_cache(RELAY_CACHE, RELAY_CACHE_MAX)
-    _trim_relay_bytes()
+    _trim_relay_cache()
 
 # ===== 清单感知多连接分片预取（对抗 CDN 每连接限速）=====
 # 实测 2026-08-24 深夜：这些免费 CDN 按"每连接"限速——单连接 ~70KB/s，
 # 双连接并发总吞吐 ~155KB/s（2.2 倍）。而 hls.js 只开单连接顺序拉分片，
 # 供需比仅 40%（HN 线实测：码率 1878kbps vs 供给 755kbps）→ 必然卡顿。
 # 中继在重写 m3u8 时记住各清单的分片顺序；每当一个分片被客户端请求，
-# 后台并发预取其后 PREFETCH_AHEAD 片入 RELAY_CACHE —— hls.js 下一片请求
-# 直接命中缓存，等效供给速度 = 并发连接数 × 单连接限速（4×70=280KB/s）。
-# v1.22（2026-09-05 需求⑥ 球迹直播卡顿）：6→8——直播分片供给波动的余量翻倍，
-# 字节预算（48MB）不变仍兜底内存。
+# 后台并发预取其后 PREFETCH_AHEAD 片入 RELAY_CACHE —— 播放器下一片请求
+# 优先命中缓存；多连接并发对抗 CDN 单连接限速，同时用真实已下载字节约束内存。
 PREFETCH_AHEAD = 8
-# 直播播放器从清单末端（直播边缘附近）起播；清单首次出现时只预热最老分片会
-# 让客户端首片仍要现场下载。最近 4 片按“最新→较旧”提交，优先命中起播窗口；
-# 后续清单刷新时已缓存/在途的分片会被去重，不会重复抓取。
-STARTUP_PREFETCH_SEGMENTS = 4
-MANIFEST_SEGS = {}          # 媒体 m3u8 url -> (原始分片 url 顺序表, ts)
+PREFETCH_MAX_UNCACHED_BYTES = 32 * 1024 * 1024
+PREFETCH_MAX_PER_HOST = 6
+PREFETCH_POOL_WORKERS = 8
+PREFETCH_MAX_INFLIGHT_TASKS = 12
+PREFETCH_MAX_MANIFEST_SEGMENTS = 12
+MANIFEST_SEGS = {}          # 媒体 m3u8 cache_key -> (原始分片 url 顺序表, ts)
 MANIFEST_SEGS_MAX = 60
 _MANIFEST_LOCK = threading.Lock()
-_prefetch_inflight = set()  # 正在预取的分片 url（防重复提交）
+_active_manifest_sets = {}  # manifest cache_key -> 该清单分片 cache_key 集合（最近 2 个清单）
+_active_cache_keys_snapshot = frozenset()  # 无锁读快照，供持 _relay_lock 的裁剪安全读取
+_prefetch_inflight = set()  # 正在预取的分片 cache_key（防重复提交）
+_prefetch_cancel_events = {}  # cache_key -> threading.Event（前台超时接管时取消慢预取）
 _prefetch_lock = threading.Lock()
+_prefetch_uncached_bytes = 0  # 预取任务当前已实际读取但尚未写入 RELAY_CACHE 的字节数
+_prefetch_budget_counter = contextvars.ContextVar("_prefetch_budget_counter", default=None)
+_prefetch_host_inflight = {}  # host -> 未完成的预取任务数（含排队任务）
+_prefetch_cond = threading.Condition(_prefetch_lock)
 try:
     from concurrent.futures import ThreadPoolExecutor
-    _prefetch_pool = ThreadPoolExecutor(max_workers=PREFETCH_AHEAD + 2, thread_name_prefix="pf")
+    _prefetch_pool = ThreadPoolExecutor(max_workers=PREFETCH_POOL_WORKERS, thread_name_prefix="pf")
 except Exception:
     _prefetch_pool = None
+
+
+def _prefetch_host(u):
+    try:
+        parsed = urlparse(u)
+        return (parsed.hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _wait_segment_cached_or_done(cache_key, timeout):
+    """在 Condition 上有界等待在途预取完成；不持锁忙等，不吞上游异常。"""
+    deadline = time.monotonic() + max(0.0, timeout)
+    shared_used = False
+    with _relay_cond:
+        while True:
+            hit = RELAY_CACHE.get(cache_key)
+            if hit and time.time() - hit[0] < RELAY_CACHE_TTL:
+                _relay_stats["cache_hits"] += 1
+                return hit, True
+            state = _segment_download_inflight.get(cache_key)
+            if state is None:
+                return None, shared_used
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, shared_used
+            if not shared_used:
+                _relay_stats["inflight_shared_hits"] += 1
+                shared_used = True
+            _relay_cond.wait(min(remaining, 0.5))
+
+
+def _claim_stream_download(cache_key):
+    """登记前台流式下载所有权；同键已有流式下载返回 False 由调用方决定共享/回退。"""
+    with _relay_cond:
+        state = _segment_download_inflight.get(cache_key)
+        if state is not None and state.get("kind") == "stream":
+            return False
+        _segment_download_inflight[cache_key] = {"kind": "stream", "ts": time.monotonic()}
+        return True
+
+
+def _release_stream_download(cache_key):
+    with _relay_cond:
+        state = _segment_download_inflight.get(cache_key)
+        if state is not None and state.get("kind") == "stream":
+            _segment_download_inflight.pop(cache_key, None)
+            _relay_cond.notify_all()
+
+
+def _cached_relay_entry(cache_key):
+    with _relay_lock:
+        hit = RELAY_CACHE.get(cache_key)
+        if hit and time.time() - hit[0] < RELAY_CACHE_TTL:
+            _relay_stats["cache_hits"] += 1
+            return hit
+    return None
+
+
+def _serve_cached_relay(handler, hit, rng, u, ref):
+    cached_body = hit[3]
+    status = 200
+    body = cached_body
+    range_headers = {}
+    can_serve_cache = not rng
+    if rng:
+        parsed_range = (None if handler.headers.get("If-Range") else
+                        _cached_byte_range(rng, len(cached_body)))
+        if parsed_range is not None:
+            status, start, end = parsed_range
+            can_serve_cache = True
+            range_headers["Accept-Ranges"] = "bytes"
+            if status == 416:
+                body = b""
+                range_headers["Content-Range"] = "bytes */%d" % len(cached_body)
+            else:
+                body = cached_body[start:end + 1]
+                range_headers["Content-Range"] = (
+                    "bytes %d-%d/%d" % (start, end, len(cached_body)))
+    if not can_serve_cache:
+        return False
+    handler.send_response(status)
+    handler.send_header("Content-Type", hit[2])
+    handler.send_header("Cache-Control", "max-age=10")
+    handler.send_header("Content-Length", str(len(body)))
+    for name, value in range_headers.items():
+        handler.send_header(name, value)
+    handler.end_headers()
+    try:
+        if body:
+            handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    if status != 416:
+        _prefetch_after(u, ref)
+    return True
+
+
+def _prefetch_budget_add(delta):
+    global _prefetch_uncached_bytes
+    counter = _prefetch_budget_counter.get()
+    with _prefetch_lock:
+        _prefetch_uncached_bytes += delta
+        if counter is not None:
+            counter.append(delta)
+
+
+def _cancel_inflight_prefetch(cache_key):
+    """前台请求等待预取超时后取消慢预取，避免两条连接并发下载同一分片抢带宽。"""
+    with _prefetch_lock:
+        event = _prefetch_cancel_events.get(cache_key)
+        if event is not None:
+            event.set()
+    with _relay_cond:
+        state = _segment_download_inflight.get(cache_key)
+        if state is not None and state.get("kind") == "prefetch":
+            _segment_download_inflight.pop(cache_key, None)
+            _relay_cond.notify_all()
+
+
+def _run_prefetch_task(su, ref, cache_key, host, cancel_event=None):
+    global _prefetch_uncached_bytes
+    budget_items = []
+    token = _prefetch_budget_counter.set(budget_items)
+    try:
+        status, _ctype, body, _err, is_m3u8 = relay_url(
+            su, ref, max_bytes=RELAY_CACHE_MAX_ITEM_BYTES, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if status == 200 and body and not is_m3u8:
+            body_len = len(body)
+            if not budget_items:
+                _prefetch_budget_add(body_len)
+            if body_len > RELAY_CACHE_MAX_ITEM_BYTES:
+                # 防御 mock / 非标准返回值：超大分片不写缓存
+                with _relay_lock:
+                    RELAY_CACHE.pop(cache_key, None)
+            else:
+                with _relay_lock:
+                    RELAY_CACHE[cache_key] = (
+                        time.time(), 200, _ctype or "application/octet-stream", body, False)
+                    _trim_relay()
+    except Exception:
+        pass  # 预取失败静默：播放器正常请求路径仍可用
+    finally:
+        _prefetch_budget_counter.reset(token)
+        with _prefetch_lock:
+            _prefetch_inflight.discard(cache_key)
+            _prefetch_cancel_events.pop(cache_key, None)
+            _prefetch_uncached_bytes = max(0, _prefetch_uncached_bytes - sum(budget_items))
+            remaining_host = _prefetch_host_inflight.get(host, 1) - 1
+            if remaining_host > 0:
+                _prefetch_host_inflight[host] = remaining_host
+            else:
+                _prefetch_host_inflight.pop(host, None)
+            _prefetch_cond.notify_all()
+        with _relay_cond:
+            state = _segment_download_inflight.get(cache_key)
+            if state is not None and state.get("kind") == "prefetch":
+                _segment_download_inflight.pop(cache_key, None)
+            _relay_cond.notify_all()
 
 
 def _prefetch_segments(segs, ref):
@@ -2452,31 +2670,63 @@ def _prefetch_segments(segs, ref):
             hit = RELAY_CACHE.get(cache_key)
             if hit and now - hit[0] < RELAY_CACHE_TTL:
                 continue
+        with _relay_cond:
+            if cache_key in _segment_download_inflight:
+                continue
+        host = _prefetch_host(su)
+        cancel_event = threading.Event()
         with _prefetch_lock:
-            if cache_key in _prefetch_inflight:
+            if (cache_key in _prefetch_inflight or
+                    len(_prefetch_inflight) >= PREFETCH_MAX_INFLIGHT_TASKS or
+                    _prefetch_host_inflight.get(host, 0) >= PREFETCH_MAX_PER_HOST):
                 continue
             _prefetch_inflight.add(cache_key)
+            _prefetch_cancel_events[cache_key] = cancel_event
+            _prefetch_host_inflight[host] = _prefetch_host_inflight.get(host, 0) + 1
+        with _relay_cond:
+            if cache_key in _segment_download_inflight:
+                with _prefetch_lock:
+                    _prefetch_inflight.discard(cache_key)
+                    _prefetch_cancel_events.pop(cache_key, None)
+                    remaining_host = _prefetch_host_inflight.get(host, 1) - 1
+                    if remaining_host > 0:
+                        _prefetch_host_inflight[host] = remaining_host
+                    else:
+                        _prefetch_host_inflight.pop(host, None)
+                continue
+            _segment_download_inflight[cache_key] = {
+                "kind": "prefetch", "ts": time.monotonic(),
+            }
+            _relay_cond.notify_all()
 
         context = contextvars.copy_context()
 
-        def task(su=su, ref=ref, cache_key=cache_key, context=context):
-            try:
-                # 预取复用 relay_url 主路径——自带 SSRF 防线（入口 host 校验）、
-                # 双 Referer 策略、防盗链垃圾体守卫，≤8MB 响应自动写入 RELAY_CACHE。
-                # 此前预取直接引用 _http：内嵌后端（Chaquopy）只有标准库、无 urllib3 →
-                # NameError 被 except 吞掉 → **设备上预取从未生效**（供给=单连接 ~1×，
-                # 设备上预取使用与直播相同的网络路径。
-                context.run(relay_url, su, ref)
-            except Exception:
-                pass  # 预取失败静默：hls.js 正常请求路径仍可用
-            finally:
-                with _prefetch_lock:
-                    _prefetch_inflight.discard(cache_key)
+        def task(su=su, ref=ref, cache_key=cache_key, context=context,
+                 host=host, cancel_event=cancel_event):
+            context.run(_run_prefetch_task, su, ref, cache_key, host, cancel_event)
 
-        if _prefetch_pool:
-            _prefetch_pool.submit(task)
-        else:
-            threading.Thread(target=task, daemon=True).start()
+        try:
+            if _prefetch_pool:
+                _prefetch_pool.submit(task)
+            else:
+                threading.Thread(target=task, daemon=True).start()
+            _relay_stat_inc("prefetch_count")
+        except Exception:
+            # 线程池拒绝提交时回滚在途标记与取消句柄，避免永久占用并发名额
+            with _prefetch_lock:
+                _prefetch_inflight.discard(cache_key)
+                _prefetch_cancel_events.pop(cache_key, None)
+                remaining_host = _prefetch_host_inflight.get(host, 1) - 1
+                if remaining_host > 0:
+                    _prefetch_host_inflight[host] = remaining_host
+                else:
+                    _prefetch_host_inflight.pop(host, None)
+                _prefetch_cond.notify_all()
+            with _relay_cond:
+                state = _segment_download_inflight.get(cache_key)
+                if state is not None and state.get("kind") == "prefetch":
+                    _segment_download_inflight.pop(cache_key, None)
+                _relay_cond.notify_all()
 
 
 def _prefetch_after(u, ref):
@@ -2497,17 +2747,27 @@ def _prefetch_after(u, ref):
 
 
 def _remember_manifest(u, raw_segs, ref):
-    """记录媒体清单的分片顺序，并预热直播边缘的最近分片以加速首帧。"""
+    """记录媒体清单分片顺序与活跃保护集合，并按原顺序并发预取整个窗口（最多 12 片）。"""
+    global _active_cache_keys_snapshot
     try:
+        manifest_key = _relay_cache_key(u)
+        manifest_segs = [_relay_cache_key(s) for s in raw_segs]
         with _MANIFEST_LOCK:
-            MANIFEST_SEGS[_relay_cache_key(u)] = (raw_segs, time.time())
+            now = time.time()
+            MANIFEST_SEGS[manifest_key] = (list(raw_segs), now)
             if len(MANIFEST_SEGS) > MANIFEST_SEGS_MAX:
                 oldest = min(MANIFEST_SEGS.items(), key=lambda kv: kv[1][1])[0]
                 MANIFEST_SEGS.pop(oldest, None)
-        # 播放器通常直接请求倒数第一/第二片；最新优先提交可先占满预取连接，
-        # 避免仍从清单头部开始下载而与客户端首片竞争。
-        _prefetch_segments(
-            list(reversed(raw_segs[-STARTUP_PREFETCH_SEGMENTS:])), ref)
+            _active_manifest_sets.pop(manifest_key, None)
+            _active_manifest_sets[manifest_key] = set(manifest_segs)
+            while len(_active_manifest_sets) > 2:
+                oldest_active = next(iter(_active_manifest_sets))
+                _active_manifest_sets.pop(oldest_active, None)
+            snapshot = set()
+            for seg_set in _active_manifest_sets.values():
+                snapshot.update(seg_set)
+            _active_cache_keys_snapshot = frozenset(snapshot)
+        _prefetch_segments(list(raw_segs[-PREFETCH_MAX_MANIFEST_SEGMENTS:]), ref)
     except Exception:
         pass
 
@@ -2887,13 +3147,116 @@ def _probe_88z_hls_playable(url, ref=None):
                 ),
             )
             if segment:
+                durations = _hls_extinf_durations(text)
+                if durations:
+                    _store_hls_window_hint(current, ref, durations)
+                    if current != url:
+                        _store_hls_window_hint(url, ref, durations)
                 return True
         return False
 
     return probe(url, 0)
 
 
-def relay_url(u, ref=None):
+_HLS_WINDOW_HINT_TTL = 20.0
+_HLS_WINDOW_HINT_MAX = 256
+_hls_window_hints = {}
+_hls_window_lock = threading.Lock()
+
+
+def _hls_extinf_durations(text):
+    durations = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("#EXTINF:"):
+            continue
+        raw = line[len("#EXTINF:"):].split(",", 1)[0].strip()
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        if value > 0 and value < 1e6:
+            durations.append(value)
+    return durations
+
+
+def _store_hls_window_hint(url, ref, durations):
+    now = time.monotonic()
+    entry = {
+        "ts": now,
+        "window_ms": int(round(sum(durations) * 1000)),
+        "segment_ms": int(round(max(durations) * 1000)),
+    }
+    if entry["window_ms"] <= 0 or entry["segment_ms"] <= 0:
+        return
+    with _hls_window_lock:
+        for key in dict.fromkeys([(url, ref), (url, None)]):
+            _hls_window_hints[key] = entry
+        if len(_hls_window_hints) > _HLS_WINDOW_HINT_MAX:
+            newest = sorted(
+                _hls_window_hints.items(), key=lambda kv: kv[1]["ts"], reverse=True
+            )[:_HLS_WINDOW_HINT_MAX]
+            keep = {k for k, _v in newest}
+            for key in list(_hls_window_hints):
+                if key not in keep:
+                    _hls_window_hints.pop(key, None)
+            for stale_key in [k for k, v in _hls_window_hints.items()
+                              if now - v["ts"] >= _HLS_WINDOW_HINT_TTL]:
+                _hls_window_hints.pop(stale_key, None)
+
+
+def _get_hls_window_hint(url, ref=None):
+    now = time.monotonic()
+    with _hls_window_lock:
+        for key in ((url, ref), (url, None)):
+            entry = _hls_window_hints.get(key)
+            if entry and now - entry["ts"] < _HLS_WINDOW_HINT_TTL:
+                return entry
+    return None
+
+
+def _read_relay_url_body(resp, is_manifest_hint, max_bytes, cancel_event=None, on_bytes=None):
+    """按有界分块读取 relay_url 响应，防止无 Content-Length 的超大响应吃满内存。
+
+    返回 (data, too_large)：too_large=True 表示超过上限或收到取消信号并提前中止。
+    """
+    limit = max_bytes
+    if limit is None and not is_manifest_hint:
+        limit = RELAY_CACHE_MAX_ITEM_BYTES
+    if limit is None:
+        limit = 2 * 1024 * 1024  # m3u8 清单正常为几 KB，2MB 上限足够防御异常响应
+    cl = ""
+    try:
+        cl = (resp.headers.get("Content-Length") or "").strip()
+    except Exception:
+        pass
+    if cl.isdigit() and int(cl) > limit:
+        return None, True
+    preloaded = getattr(resp, "data", None)
+    if preloaded is not None:
+        if cancel_event is not None and cancel_event.is_set():
+            return None, True
+        if on_bytes is not None:
+            on_bytes(min(len(preloaded), limit + 1))
+        return preloaded[:limit + 1], len(preloaded) > limit
+    chunks = []
+    total = 0
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return None, True
+        chunk = resp.read(min(256 * 1024, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if on_bytes is not None:
+            on_bytes(len(chunk))
+        if total > limit:
+            return b"".join(chunks)[:limit + 1], True
+    return b"".join(chunks), False
+
+
+def relay_url(u, ref=None, max_bytes=None, cancel_event=None):
     """
     HLS 中继：经本服务转发 m3u8/分片/直链，规避跨域与防盗链。
     播放列表中的每个 URI 被重写为 /api/relay?u=...&ref=...（绝对路径）。
@@ -2915,10 +3278,9 @@ def relay_url(u, ref=None):
     is_manifest = "m3u8" in u.lower()
     cache_key = _relay_cache_key(u)
     if not is_manifest:
-        with _relay_lock:
-            hit = RELAY_CACHE.get(cache_key)
-            if hit and time.time() - hit[0] < RELAY_CACHE_TTL:
-                return hit[1], hit[2], hit[3], None, hit[4]
+        hit = _cached_relay_entry(cache_key)
+        if hit:
+            return hit[1], hit[2], hit[3], None, hit[4]
 
     # 出站策略见 _relay_strategies。
     strategies = _relay_strategies(ref)
@@ -2928,18 +3290,36 @@ def relay_url(u, ref=None):
         resp = None
         fully_read = False
         try:
-            resp, final = _open_upstream(u, headers, read_timeout=12, preload=True)
+            preload = max_bytes is None
+            if not is_manifest:
+                _relay_stat_inc("upstream_segment_requests")
+            resp, final = _open_upstream(u, headers, read_timeout=12, preload=preload)
             status = resp.status
             if status >= 400:
                 # 403 = 未开播（腾讯云 VCLOUD 约定），无需再用另一种 Referer 策略重试，
                 # 直接返回 502 让前端进入「信号尚未开播」自动重试。
                 raise RuntimeError("HTTP %d from %s" % (status, u))
-            data = resp.data if HAS_URLLIB3 else resp.read()
-            fully_read = True
             ctype = resp.headers.get("Content-Type", "") or ""
+            pre_cl = (resp.headers.get("Content-Length") or "").strip()
+            size_limit = max_bytes if max_bytes is not None else RELAY_CACHE_MAX_ITEM_BYTES
+            is_manifest_hint = "m3u8" in u.lower() or "mpegurl" in ctype.lower()
+            if not is_manifest_hint and pre_cl.isdigit() and int(pre_cl) > size_limit:
+                raise RuntimeError("relay segment exceeds size limit (%s bytes)" % pre_cl)
+            if max_bytes is not None:
+                on_bytes = (lambda n: _prefetch_budget_add(n)) if cancel_event is not None else None
+                body_data, too_large = _read_relay_url_body(
+                    resp, is_manifest_hint, max_bytes, cancel_event, on_bytes)
+                if too_large:
+                    raise RuntimeError("relay segment exceeds size limit")
+                data = body_data
+            else:
+                data = resp.data if HAS_URLLIB3 else resp.read()
+            fully_read = True
             break  # 成功
         except Exception as e:
             last_err = e
+            if cancel_event is not None and cancel_event.is_set():
+                break
             # v1.22（2026-09-05 需求⑦）：403 不再立即终止——实测 plu 线 CDN
             #（bf.njscwh.com）对「带 yoozb Referer」反而 403、无 Referer 秒开；
             # 旧逻辑「403 即判未开播直接 502」把这类可用源整线打死（原站浏览器
@@ -2953,7 +3333,7 @@ def relay_url(u, ref=None):
                 # an unsuccessful response must be closed without being drained.
                 try:
                     _release_relay_response(
-                        resp, fully_read=(fully_read or HAS_URLLIB3))
+                        resp, fully_read=(fully_read or (HAS_URLLIB3 and preload)))
                 except Exception:
                     pass
     if data is None:
@@ -3031,10 +3411,11 @@ def relay_url(u, ref=None):
         # 非 m3u8（.ts 分片/直链）：仅小文件（≤8MB）写入短缓存，
         # 防 hls.js 重试风暴重复请求 CDN；大文件（直链视频）走流式转发不缓存，
         # 否则内存缓存会吞掉整部影片。
-        with _relay_lock:
-            if status == 200 and len(data) <= 8 * 1024 * 1024:
-                RELAY_CACHE[cache_key] = (time.time(), 200, ctype or "application/octet-stream", data, is_m3u8)
-                _trim_relay()
+        if cancel_event is None:
+            with _relay_lock:
+                if status == 200 and len(data) <= 8 * 1024 * 1024:
+                    RELAY_CACHE[cache_key] = (time.time(), 200, ctype or "application/octet-stream", data, is_m3u8)
+                    _trim_relay()
     return 200, ctype or "application/octet-stream", data, None, is_m3u8
 
 
@@ -3147,6 +3528,8 @@ def relay_stream(u, ref=None, rng=None, chunk=128 * 1024):
         if rng:
             headers = dict(headers, Range=rng)
         try:
+            if "m3u8" not in u.lower():
+                _relay_stat_inc("upstream_segment_requests")
             resp, _final = _open_upstream(u, headers, read_timeout=30, preload=False)
             if resp.status >= 400:
                 _release_relay_response(resp)
@@ -4476,123 +4859,98 @@ class Handler(SimpleHTTPRequestHandler):
             # as a TS segment and fail before the first frame.
             if not is_m3u8_url:
                 cache_key = _relay_cache_key(u)
-                with _relay_lock:
-                    hit = RELAY_CACHE.get(cache_key)
-                    if hit and time.time() - hit[0] >= RELAY_CACHE_TTL:
-                        hit = None
-
-                # RELAY_CACHE stores only complete, status-200 non-manifest bodies.
-                # Serve valid single byte ranges from those bodies; malformed or
-                # multi-range requests continue through the upstream Range path.
-                if hit and hit[1] == 200 and not hit[4]:
-                    cached_body = hit[3]
-                    status = 200
-                    body = cached_body
-                    range_headers = {}
-                    can_serve_cache = not rng
-                    if rng:
-                        # The compact cache tuple has no validators to compare
-                        # with If-Range, so let the origin evaluate that request.
-                        parsed_range = (None if self.headers.get("If-Range") else
-                                        _cached_byte_range(rng, len(cached_body)))
-                        if parsed_range is not None:
-                            status, start, end = parsed_range
-                            can_serve_cache = True
-                            range_headers["Accept-Ranges"] = "bytes"
-                            if status == 416:
-                                body = b""
-                                range_headers["Content-Range"] = "bytes */%d" % len(cached_body)
-                            else:
-                                body = cached_body[start:end + 1]
-                                range_headers["Content-Range"] = (
-                                    "bytes %d-%d/%d" % (start, end, len(cached_body)))
-
-                    if can_serve_cache:
-                        # 注意：_prefetch_after 绝不能在 _relay_lock 内调用——
-                        # Lock 不可重入，其内部的缓存查询会同线程死锁，
-                        # 拖死整个中继（实测复现：全站分片请求超时）
-                        self.send_response(status)
-                        self.send_header("Content-Type", hit[2])
-                        self.send_header("Cache-Control", "max-age=10")
-                        self.send_header("Content-Length", str(len(body)))
-                        for name, value in range_headers.items():
-                            self.send_header(name, value)
-                        self.end_headers()
-                        try:
-                            if body:
-                                self.wfile.write(body)
-                        except (BrokenPipeError, ConnectionResetError):
-                            return
-                        if status != 416:
-                            _prefetch_after(u, ref)  # 锁外触发：继续预取后继片
+                claimed_stream = False
+                # 注意：_prefetch_after 绝不能在 _relay_lock 内调用——
+                # Lock 不可重入，其内部的缓存查询会同线程死锁。
+                try:
+                    hit = _cached_relay_entry(cache_key)
+                    if hit and hit[1] == 200 and not hit[4] and _serve_cached_relay(self, hit, rng, u, ref):
                         return
-                try:
-                    status, ctype, extra, it, _m = relay_stream(u, ref, rng)
-                except Exception as e:
-                    status, ctype, extra, it = 500, "text/plain; charset=utf-8", {}, iter(
-                        ("relay stream crash: %s" % str(e)[:200]).encode("utf-8"))
-                sent = 0
-                promised = 0
-                try:
-                    promised = int(extra.get("Content-Length") or 0)
-                except Exception:
+
+                    if not rng:
+                        # 同一片正在被预取或前台流式下载时，有界等待共享完整缓存结果；
+                        # 超时或预取失败立即回退流式拉取，绝不影响首字节路径。
+                        with _relay_cond:
+                            inflight = _segment_download_inflight.get(cache_key)
+                            inflight_kind = inflight.get("kind") if inflight else None
+                        if inflight is not None:
+                            shared_hit, _shared = _wait_segment_cached_or_done(
+                                cache_key, RELAY_SHARED_WAIT_TIMEOUT)
+                            if (shared_hit and shared_hit[1] == 200 and not shared_hit[4]
+                                    and _serve_cached_relay(self, shared_hit, None, u, ref)):
+                                return
+                            if inflight_kind == "prefetch":
+                                _cancel_inflight_prefetch(cache_key)
+                        claimed_stream = _claim_stream_download(cache_key)
+
+                    try:
+                        status, ctype, extra, it, _m = relay_stream(u, ref, rng)
+                    except Exception as e:
+                        status, ctype, extra, it = 500, "text/plain; charset=utf-8", {}, iter(
+                            ("relay stream crash: %s" % str(e)[:200]).encode("utf-8"))
+                    sent = 0
                     promised = 0
-                # 非 Range 媒体由 relay_stream 标记 chunked 下发行（见其中注释：
-                # 上游虚报 CL 短交付时按完整 body 干净收尾，不再硬报缺字节）。
-                # HTTP/1.0 客户端不支持 chunked → 退化为「无 CL + 关闭分帧」。
-                use_chunked = (
-                    (extra.get("Transfer-Encoding") or "").lower() == "chunked"
-                    and self.request_version >= "HTTP/1.1"
-                )
-                try:
-                    self.send_response(status)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Cache-Control", "max-age=10")
-                    for k, v in extra.items():
-                        if k.lower() == "transfer-encoding" and not use_chunked:
-                            continue   # 1.0 客户端：不发 chunked 头，走关闭分帧
-                        self.send_header(k, v)
-                    if not use_chunked and "Content-Length" not in extra:
-                        # 真流式（长度未知）：HTTP/1.1 下必须显式关闭连接分帧，
-                        # 否则客户端不知道 body 何时结束 → 分片请求挂起（卡顿推手）
-                        self.send_header("Connection", "close")
-                        self.close_connection = True
-                    # 统一 end_headers()：带 CORS（Android WebView file:// 必需）
-                    self.end_headers()
-                    for chunk in it:
+                    try:
+                        promised = int(extra.get("Content-Length") or 0)
+                    except Exception:
+                        promised = 0
+                    # 非 Range 媒体由 relay_stream 标记 chunked 下发行（见其中注释：
+                    # 上游虚报 CL 短交付时按完整 body 干净收尾，不再硬报缺字节）。
+                    # HTTP/1.0 客户端不支持 chunked → 退化为「无 CL + 关闭分帧」。
+                    use_chunked = (
+                        (extra.get("Transfer-Encoding") or "").lower() == "chunked"
+                        and self.request_version >= "HTTP/1.1"
+                    )
+                    try:
+                        self.send_response(status)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Cache-Control", "max-age=10")
+                        for k, v in extra.items():
+                            if k.lower() == "transfer-encoding" and not use_chunked:
+                                continue   # 1.0 客户端：不发 chunked 头，走关闭分帧
+                            self.send_header(k, v)
+                        if not use_chunked and "Content-Length" not in extra:
+                            # 真流式（长度未知）：HTTP/1.1 下必须显式关闭连接分帧，
+                            # 否则客户端不知道 body 何时结束 → 分片请求挂起（卡顿推手）
+                            self.send_header("Connection", "close")
+                            self.close_connection = True
+                        # 统一 end_headers()：带 CORS（Android WebView file:// 必需）
+                        self.end_headers()
+                        for chunk in it:
+                            if use_chunked:
+                                self.wfile.write(("%x\r\n" % len(chunk)).encode("ascii"))
+                                self.wfile.write(chunk)
+                                self.wfile.write(b"\r\n")
+                            else:
+                                self.wfile.write(chunk)
+                            sent += len(chunk)
                         if use_chunked:
-                            self.wfile.write(("%x\r\n" % len(chunk)).encode("ascii"))
-                            self.wfile.write(chunk)
-                            self.wfile.write(b"\r\n")
+                            # 终止块 = 完整 body：上游短交付（虚报 CL 的中间盒形态）到
+                            # 此为止按完整接收（TS 尾包残缺解复用器可弃），不再硬失败
+                            self.wfile.write(b"0\r\n\r\n")
+                            _prefetch_after(u, ref)
+                        # 短包防护：上游中断导致 body < 已承诺 Content-Length 时，
+                        # 必须掐断连接（close FIN）——keep-alive 下干净收尾会让客户端
+                        # 把截断分片当完整数据解复用 → 解码器/hls worker 卡死无报错。
+                        elif promised and sent < promised:
+                            self.close_connection = True
                         else:
-                            self.wfile.write(chunk)
-                        sent += len(chunk)
-                    if use_chunked:
-                        # 终止块 = 完整 body：上游短交付（虚报 CL 的中间盒形态）到
-                        # 此为止按完整接收（TS 尾包残缺解复用器可弃），不再硬失败
-                        self.wfile.write(b"0\r\n\r\n")
-                        _prefetch_after(u, ref)
-                    # 短包防护：上游中断导致 body < 已承诺 Content-Length 时，
-                    # 必须掐断连接（close FIN）——keep-alive 下干净收尾会让客户端
-                    # 把截断分片当完整数据解复用 → 解码器/hls worker 卡死无报错。
-                    # 掐断后 Chromium 立刻报 ERR_CONTENT_LENGTH_MISMATCH → hls.js
-                    # 走网络错误重试（可命中短缓存），秒级恢复而非冻结。
-                    elif promised and sent < promised:
+                            _prefetch_after(u, ref)  # 完整转发 → 预取后继片（多连接对抗限速）
+                        return
+                    except (BrokenPipeError, ConnectionResetError):
+                        return  # 客户端断开（seek/切源），停止转发
+                    except Exception:
+                        # 生成器中途失败（上游超时/重置/读错误）：不写 chunked 终止块
+                        # 直接掐断连接 → 客户端网络错误 → 既有重试链（同旧短包语义）
                         self.close_connection = True
-                    else:
-                        _prefetch_after(u, ref)  # 完整转发 → 预取后继片（多连接对抗限速）
-                    return
-                except (BrokenPipeError, ConnectionResetError):
-                    return  # 客户端断开（seek/切源），停止转发
-                except Exception:
-                    # 生成器中途失败（上游超时/重置/读错误）：不写 chunked 终止块
-                    # 直接掐断连接 → 客户端网络错误 → 既有重试链（同旧短包语义）
-                    self.close_connection = True
-                    return
+                        return
+                    finally:
+                        close_stream = getattr(it, "close", None)
+                        if close_stream is not None:
+                            close_stream()
                 finally:
-                    close_stream = getattr(it, "close", None)
-                    if close_stream is not None:
-                        close_stream()
+                    if claimed_stream:
+                        _release_stream_download(cache_key)
             # ---- m3u8 播放列表：整包重写（分片/密钥指回本代理）----
             try:
                 status, ctype, body, _err, is_m3u8 = relay_url(u, ref)

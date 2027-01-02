@@ -44,15 +44,48 @@ class PlaybackTelemetryTest {
 
     @Test
     fun unmeasuredSessionStagesUseMinusOneUntilFirstFrame() = withSilentSink {
-        val session = PlaybackTelemetry.newSession("live:match-123")
+        var nowNs = 5_000_000_000L
+        val session = PlaybackTelemetry.newSession("live:match-123") { nowNs }
 
         assertEquals(-1L, session.summary().totalClickToFrameMs)
         session.mark(PlaybackTelemetry.Stage.RESOLVE_START)
+        nowNs += 10_000_000L
         session.mark(PlaybackTelemetry.Stage.PLAYER_PREPARE)
-        assertEquals(-1L, session.summary().totalClickToFrameMs)
+        val partial = session.summary()
+        assertEquals(0L, partial.detailMs)
+        assertEquals(-1L, partial.resolveMs)
+        assertEquals(-1L, partial.prepareMs)
+        assertEquals(-1L, partial.firstFrameMs)
+        assertEquals(-1L, partial.totalClickToFrameMs)
 
+        nowNs += 40_000_000L
         session.mark(PlaybackTelemetry.Stage.FIRST_FRAME)
-        assertTrue(session.summary().totalClickToFrameMs >= 0L)
+        val done = session.summary()
+        assertEquals(-1L, done.resolveMs)
+        assertEquals(-1L, done.prepareMs)
+        assertEquals(40L, done.firstFrameMs)
+        assertEquals(50L, done.totalClickToFrameMs)
+    }
+
+    @Test
+    fun segmentDurationsMeasureBetweenAdjacentStageMarks() = withSilentSink {
+        var nowNs = 2_000_000_000L
+        val session = PlaybackTelemetry.newSession("live:segments") { nowNs }
+        nowNs += 12_000_000L
+        session.mark(PlaybackTelemetry.Stage.RESOLVE_START)
+        nowNs += 88_000_000L
+        session.mark(PlaybackTelemetry.Stage.RESOLVE_FIRST_SOURCE)
+        nowNs += 35_000_000L
+        session.mark(PlaybackTelemetry.Stage.PLAYER_PREPARE)
+        nowNs += 240_000_000L
+        session.mark(PlaybackTelemetry.Stage.FIRST_FRAME)
+
+        val summary = session.summary()
+        assertEquals(12L, summary.detailMs)
+        assertEquals(88L, summary.resolveMs)
+        assertEquals(35L, summary.prepareMs)
+        assertEquals(240L, summary.firstFrameMs)
+        assertEquals(375L, summary.totalClickToFrameMs)
     }
 
     @Test

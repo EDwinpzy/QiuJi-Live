@@ -193,4 +193,93 @@ class LiveMatchVisibilityTest {
         assertFalse(liveRefreshDue(lastAttemptAt = 1_000L, now = 10_499L))
         assertTrue(liveRefreshDue(lastAttemptAt = 1_000L, now = 10_500L))
     }
+
+    @Test
+    fun liveCardPositionMatchesLazyColumnItemLayoutAcrossGroups() {
+        fun m(id: String, date: String) = MatchItem(matchId = id, home = "甲", away = "乙", date = date)
+        val groups = linkedMapOf(
+            "today" to (0 until 5).map { m("t$it", "today") },
+            "empty" to emptyList(),
+            "tomorrow" to (0 until 9).map { m("m$it", "tomorrow") },
+        )
+
+        // hero=0，today 头=1、占位=2，LazyRow 行=3；empty 头=4、占位=5（无内容行）；
+        // tomorrow 头=6、占位=7，四列三行分别为 8、9、10；bottom-pad=11。
+        assertEquals(LiveCardPosition(3, inFirstGroupRow = true, horizontalIndex = 0), liveCardPosition(groups, "t0"))
+        assertEquals(LiveCardPosition(3, inFirstGroupRow = true, horizontalIndex = 4), liveCardPosition(groups, "t4"))
+        assertEquals(LiveCardPosition(8, inFirstGroupRow = false, horizontalIndex = 0), liveCardPosition(groups, "m0"))
+        assertEquals(LiveCardPosition(8, inFirstGroupRow = false, horizontalIndex = 0), liveCardPosition(groups, "m3"))
+        assertEquals(LiveCardPosition(9, inFirstGroupRow = false, horizontalIndex = 0), liveCardPosition(groups, "m4"))
+        assertEquals(LiveCardPosition(10, inFirstGroupRow = false, horizontalIndex = 0), liveCardPosition(groups, "m8"))
+        assertNull(liveCardPosition(groups, "missing"))
+    }
+
+    @Test
+    fun liveCardPositionHandlesEmptyFirstGroupBecauseOnlyFirstIndexUsesLazyRow() {
+        fun m(id: String, date: String) = MatchItem(matchId = id, home = "甲", away = "乙", date = date)
+        // groupLiveMatches 固定保留今日/明日空分区：今日在 index=0 为空时不产内容行，明日 groupIndex=1 按 4 列分行。
+        val groups = linkedMapOf(
+            "today" to emptyList<MatchItem>(),
+            "tomorrow" to (0 until 5).map { m("m$it", "tomorrow") },
+        )
+
+        assertEquals(LiveCardPosition(5, inFirstGroupRow = false, horizontalIndex = 0), liveCardPosition(groups, "m0"))
+        assertEquals(LiveCardPosition(6, inFirstGroupRow = false, horizontalIndex = 0), liveCardPosition(groups, "m4"))
+    }
+
+    @Test
+    fun voiceScheduleSettledCoversEmptyMatchesAndTerminalError() {
+        assertFalse(voiceScheduleSettled(LiveUiState(loading = true)))
+        assertFalse(voiceScheduleSettled(LiveUiState(loading = false, refreshFinished = false)))
+        assertTrue(voiceScheduleSettled(LiveUiState(loading = false, refreshFinished = true)))
+        assertTrue(voiceScheduleSettled(LiveUiState(loading = true, error = "断网", refreshFinished = true)))
+        assertTrue(voiceScheduleSettled(LiveUiState(loading = false, error = "断网", refreshFinished = true)))
+    }
+
+    @Test
+    fun voiceScheduleResolutionKeepsPromptContractsAndTerminalStates() {
+        val live = MatchItem("live-1", "国际米兰", "罗马", league = "意甲", status = "live")
+        val upcoming = MatchItem("up-1", "国际米兰", "罗马", league = "意甲", status = "upcoming")
+
+        assertEquals(
+            VoiceScheduleResolution.Message("确认赛程超时，请稍后重试"),
+            voiceScheduleResolution(null, "国米"),
+        )
+        assertEquals(
+            VoiceScheduleResolution.Message("赛程加载失败，无法打开国米的直播"),
+            voiceScheduleResolution(LiveUiState(error = "HTTP 500", refreshFinished = true), "国米"),
+        )
+        assertEquals(
+            VoiceScheduleResolution.Message("当前暂无赛程，无法打开国米的直播"),
+            voiceScheduleResolution(LiveUiState(refreshFinished = true, lastRefreshOk = true), "国米"),
+        )
+        assertEquals(
+            VoiceScheduleResolution.Message("赛程刷新失败，无法确认国米是否正在直播"),
+            voiceScheduleResolution(
+                LiveUiState(matches = listOf(live), refreshFinished = true, freshData = true, lastRefreshOk = false),
+                "国米",
+            ),
+        )
+        assertEquals(
+            VoiceScheduleResolution.Message("未找到皇马的比赛"),
+            voiceScheduleResolution(
+                LiveUiState(matches = listOf(live), refreshFinished = true, freshData = true, lastRefreshOk = true),
+                "皇马",
+            ),
+        )
+        assertEquals(
+            VoiceScheduleResolution.Message("国际米兰 vs 罗马未开赛，暂无可打开的直播画面", "up-1", true),
+            voiceScheduleResolution(
+                LiveUiState(matches = listOf(upcoming), refreshFinished = true, freshData = true, lastRefreshOk = true),
+                "国米",
+            ),
+        )
+        assertEquals(
+            VoiceScheduleResolution.Open(live),
+            voiceScheduleResolution(
+                LiveUiState(matches = listOf(live), refreshFinished = true, freshData = true, lastRefreshOk = true),
+                "国米",
+            ),
+        )
+    }
 }
