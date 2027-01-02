@@ -19,6 +19,8 @@ internal data class LiveStreamPayload(
     val name: String,
     val url: String,
     val referer: String,
+    val windowMs: Long = 0L,
+    val segmentMs: Long = 0L,
 )
 
 /** Result of resolving one known source ID again. Only [SourceOffline] permits switching away. */
@@ -48,6 +50,8 @@ internal object LiveStreamPayloadParser {
                 name = text(entry, "name").ifBlank { source },
                 url = url,
                 referer = text(entry, "referer").ifBlank { DEFAULT_REFERER },
+                windowMs = positiveMs(entry, "window_ms"),
+                segmentMs = positiveMs(entry, "segment_ms"),
             )
         }
     }
@@ -88,8 +92,16 @@ internal object LiveStreamPayloadParser {
             referer = text(root, "referer").ifBlank {
                 fallbackReferer.ifBlank { DEFAULT_REFERER }
             },
+            windowMs = positiveMs(root, "window_ms"),
+            segmentMs = positiveMs(root, "segment_ms"),
             ),
         )
+    }
+
+    private fun positiveMs(json: JSONObject, key: String): Long {
+        if (json.isNull(key)) return 0L
+        val value = json.optLong(key, 0L)
+        return if (value > 0L && value <= 600_000L) value else 0L
     }
 
     private fun text(json: JSONObject, key: String): String =

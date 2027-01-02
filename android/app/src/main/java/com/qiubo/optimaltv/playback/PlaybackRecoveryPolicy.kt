@@ -1,5 +1,14 @@
 package com.qiubo.optimaltv.playback
 
+/** Bounds live-window seek-to-edge recovery so a dead short window cannot loop forever. */
+object LiveWindowExceptionPolicy {
+    const val REPEAT_WINDOW_MS = 30_000L
+
+    /** True = seek to live edge in place; False = escalate to the source-switching recovery ladder. */
+    fun shouldRecoverInPlace(lastBehindAtMs: Long, nowMs: Long): Boolean =
+        lastBehindAtMs <= 0L || nowMs - lastBehindAtMs >= REPEAT_WINDOW_MS
+}
+
 enum class RecoveryAction {
     REFRESH_CURRENT,
     SWITCH_SOURCE,

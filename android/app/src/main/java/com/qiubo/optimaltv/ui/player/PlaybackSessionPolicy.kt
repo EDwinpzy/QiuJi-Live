@@ -8,7 +8,13 @@ internal object PlaybackSessionPolicy {
     enum class ReplacementCandidateAction { SWITCH, TRY_NEXT, RESCAN, KEEP_CURRENT }
 
     const val MAX_LIVE_END_RECOVERIES = 1
-    const val AUTOMATIC_SOURCE_SCAN_STABLE_MS = 60_000L
+    const val AUTOMATIC_SOURCE_SCAN_STABLE_MS = 12_000L
+    const val CHOPPY_STALL_WINDOW_MS = 60_000L
+    const val CHOPPY_STALL_TRIGGER_COUNT = 4
+    const val SMALL_UPGRADE_WINDOW_MAX_MS = 7_200L
+    const val LARGE_UPGRADE_WINDOW_MIN_MS = 12_000L
+    const val MANUAL_SOURCE_SWITCH_UPGRADE_GUARD_MS = 60_000L
+    const val PREPARED_BACKUP_TTL_MS = 15_000L
 
     fun isCurrent(
         requestGeneration: Int,
@@ -69,6 +75,136 @@ internal object PlaybackSessionPolicy {
 
     fun nextUntriedLine(lineCount: Int, activeLine: Int, triedLines: Set<Int>): Int? =
         (0 until lineCount).firstOrNull { it != activeLine && it !in triedLines }
+
+    /**
+     * Count distinct BUFFERING episodes inside a trailing window so repeated short rebuffer spikes
+     * (each < 3.5s, never hitting the long-stall ladder) still trigger line replacement.
+     */
+    fun shortStallWindowCount(recentStallAtMs: List<Long>, nowMs: Long, windowMs: Long = CHOPPY_STALL_WINDOW_MS): Int =
+        recentStallAtMs.count { at -> nowMs - at in 0L..windowMs }
+
+    fun isChoppyPlayback(recentStallAtMs: List<Long>, nowMs: Long): Boolean =
+        shortStallWindowCount(recentStallAtMs, nowMs) >= CHOPPY_STALL_TRIGGER_COUNT
+
+    /**
+     * Non-stable discovery deadline reached: start a background complete scan once per match as soon
+     * as the session is alive and no foreground recovery/resolve is in flight, even if short rebuffers occur.
+     */
+    fun shouldForceAutoScanAfterDeadline(
+        elapsedSinceFirstFrameMs: Long,
+        deadlineMs: Long = AUTOMATIC_SOURCE_SCAN_STABLE_MS,
+        sessionActive: Boolean,
+        recoveryInFlight: Boolean,
+        replacementInFlight: Boolean,
+        fatal: Boolean,
+    ): Boolean = elapsedSinceFirstFrameMs >= deadlineMs && sessionActive &&
+        !recoveryInFlight && !replacementInFlight && !fatal
+
+    /**
+     * Backup preparation prefers complete-scan untried lines, then the caller's next untried
+     * candidate, and finally any non-offline alternate so recovery still has a candidate to resolve.
+     */
+    fun backupPreparationCandidate(
+        lineCount: Int,
+        activeLine: Int,
+        offlineLines: Set<Int>,
+        completeResolvedLines: Set<Int>,
+        triedLines: Set<Int>,
+        untriedSource: Int?,
+    ): Int? {
+        val available = (0 until lineCount).filter { it != activeLine && it !in offlineLines }
+        if (available.isEmpty()) return null
+        return available.firstOrNull { it in completeResolvedLines && it !in triedLines }
+            ?: untriedSource?.takeIf { it in available }
+            ?: available.firstOrNull()
+    }
+
+    /** A prepared backup URL is reusable only within the same session and its short freshness window. */
+    fun canReusePreparedBackup(
+        preparedSessionGeneration: Int,
+        currentSessionGeneration: Int,
+        preparedActiveLine: Int,
+        currentActiveLine: Int,
+        preparedLine: Int,
+        preparedAgeMs: Long,
+    ): Boolean = preparedSessionGeneration == currentSessionGeneration &&
+        preparedActiveLine == currentActiveLine &&
+        preparedLine != currentActiveLine &&
+        preparedAgeMs >= 0L &&
+        preparedAgeMs < PREPARED_BACKUP_TTL_MS
+
+    /** Prefer a still-available remembered line, then the backend recommendation, then index 0. */
+    fun initialBootSourceId(
+        remembered: String?,
+        recommended: String?,
+        availableIds: List<String>,
+        windowMsBySource: Map<String, Long> = emptyMap(),
+    ): String {
+        val healthyRecommended = recommended?.takeIf { it in availableIds && (windowMsBySource[it] ?: 0L) >= 12_000L }
+        if (!remembered.isNullOrBlank() && remembered in availableIds) {
+            val rememberedWindow = windowMsBySource[remembered] ?: 0L
+            if (!(rememberedWindow in 1L..7_200L && healthyRecommended != null)) {
+                return remembered
+            }
+        }
+        if (recommended != null && recommended in availableIds) return recommended
+        return availableIds.firstOrNull().orEmpty()
+    }
+
+    /**
+     * Choose a complete-scan, non-offline, untried line with a materially larger HLS window.
+     * Unknown current windows never trigger an upgrade. Larger windows win, then lower index.
+     */
+    fun preferredWindowUpgradeCandidate(
+        currentLineIdx: Int,
+        currentWindowMs: Long,
+        sourceIds: List<String>,
+        completeResolvedLines: Set<Int>,
+        offlineLines: Set<Int>,
+        windowMsBySource: Map<String, Pair<Long, Long>>,
+        excludedLineIndices: Set<Int>,
+    ): Int? {
+        if (currentLineIdx !in sourceIds.indices) return null
+        if (currentWindowMs !in 1L..SMALL_UPGRADE_WINDOW_MAX_MS) return null
+        return sourceIds.indices
+            .asSequence()
+            .filter { index ->
+                index != currentLineIdx &&
+                    index !in offlineLines &&
+                    index !in excludedLineIndices &&
+                    index in completeResolvedLines &&
+                    (windowMsBySource[sourceIds[index]]?.first ?: 0L) >= LARGE_UPGRADE_WINDOW_MIN_MS
+            }
+            .maxWithOrNull(
+                compareBy<Int>(
+                    { windowMsBySource[sourceIds[it]]?.first ?: 0L },
+                    { -it },
+                ),
+            )
+    }
+
+    /** At most one automatic window upgrade per match, and never right after a manual switch. */
+    fun shouldUpgradeToLargerWindow(
+        userPaused: Boolean,
+        systemResumeNeeded: Boolean,
+        fatalMsg: String?,
+        sourceResolving: Boolean,
+        awaitingPrepare: Boolean,
+        recoveryInFlight: Boolean,
+        replacementInFlight: Boolean,
+        upgradeAlreadyAttempted: Boolean,
+        lastManualSwitchAtMs: Long,
+        nowMs: Long,
+    ): Boolean = !userPaused &&
+        !systemResumeNeeded &&
+        fatalMsg == null &&
+        !sourceResolving &&
+        !awaitingPrepare &&
+        !recoveryInFlight &&
+        !replacementInFlight &&
+        !upgradeAlreadyAttempted &&
+        (lastManualSwitchAtMs <= 0L ||
+            nowMs - lastManualSwitchAtMs >= MANUAL_SOURCE_SWITCH_UPGRADE_GUARD_MS)
 
     /** Only a server-confirmed offline route may leave the current stream. */
     fun liveSourceRefreshAction(

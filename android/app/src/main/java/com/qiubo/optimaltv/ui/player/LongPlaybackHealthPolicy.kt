@@ -127,7 +127,41 @@ object LongPlaybackHealthPolicy {
      * 用户只能退出重进。这里用渲染帧数做硬信号：位置前进 + 帧数不增持续
      * [FREEZE_POSITION_MOVING_MS] → 冻结，需要重建引擎。
      */
-    const val FREEZE_POSITION_MOVING_MS = 30_000L
+    const val FREEZE_POSITION_MOVING_MS = 10_000L
+
+    /** 一次冻结处置后的冷却窗口，避免同一故障连续触发恢复。 */
+    const val FREEZE_COOLDOWN_MS = 60_000L
+
+    /**
+     * 每秒冻结累计：只有「位置在前进且帧计数可用但未增长」才累加，其余一律清零。
+     * 引擎不支持帧计数（rendered < 0）时传 framesUnavailableOrAdvanced = true，退回位置/缓冲逻辑。
+     */
+    fun nextFreezeMs(
+        previousMs: Long,
+        positionAdvanced: Boolean,
+        framesUnavailableOrAdvanced: Boolean,
+        stepMs: Long = 1_000L,
+    ): Long = if (framesUnavailableOrAdvanced || !positionAdvanced || stepMs <= 0L) {
+        0L
+    } else {
+        previousMs.coerceAtLeast(0L) + stepMs
+    }
+
+    fun freezeCooldownActive(nowMs: Long, lastFreezeAtMs: Long): Boolean =
+        lastFreezeAtMs >= 0L && (nowMs - lastFreezeAtMs) in 0L until FREEZE_COOLDOWN_MS
+
+    /** 冻结检测只在已出首帧、READY 且真实播放时启用；暂停/后台/未出首帧一律不参与。 */
+    fun canTrackFreeze(
+        startedThisSession: Boolean,
+        firstFrameRecorded: Boolean,
+        awaitingPrepare: Boolean,
+        fatal: Boolean,
+        userPaused: Boolean,
+        systemResumeNeeded: Boolean,
+        ready: Boolean,
+        playing: Boolean,
+    ): Boolean = startedThisSession && firstFrameRecorded && !awaitingPrepare && !fatal &&
+        !userPaused && !systemResumeNeeded && ready && playing
 
     fun isFrozen(positionMoving: Boolean, renderedNotIncreasingForMs: Long): Boolean =
         positionMoving && renderedNotIncreasingForMs >= FREEZE_POSITION_MOVING_MS

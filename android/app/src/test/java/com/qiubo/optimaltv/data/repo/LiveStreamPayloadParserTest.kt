@@ -178,4 +178,58 @@ class LiveStreamPayloadParserTest {
         assertEquals(listOf("88z_4"), parsed.map { it.source })
         assertEquals(listOf("线路A2"), parsed.map { it.name })
     }
+
+    @Test
+    fun `backend probed HLS window hints pass through and invalid values become unknown`() {
+        val parsed = LiveStreamPayloadParser.available(
+            JSONObject(
+                """
+                {
+                  "sources": [
+                    {"url":"https://cdn.example/a.m3u8","player":"m3u8","source":"s-a","window_ms":6000,"segment_ms":2000},
+                    {"url":"https://cdn.example/b.m3u8","player":"m3u8","source":"s-b","window_ms":-1,"segment_ms":"bad"},
+                    {"url":"https://cdn.example/c.m3u8","player":"m3u8","source":"s-c"}
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(listOf(6_000L, 0L, 0L), parsed.map { it.windowMs })
+        assertEquals(listOf(2_000L, 0L, 0L), parsed.map { it.segmentMs })
+
+        val renewed = LiveStreamPayloadParser.renewed(
+            root = JSONObject(
+                """{"url":"https://cdn.example/a.m3u8","source":"s-a","window_ms":8000,"segment_ms":4000}""",
+            ),
+            requestedSource = "s-a",
+        )
+        assertEquals(8_000L, renewed?.windowMs)
+        assertEquals(4_000L, renewed?.segmentMs)
+    }
+
+    @Test
+    fun `recommended source hint never reorders or filters server sources`() {
+        val root = JSONObject(
+            """
+            {
+              "recommended_source": "s-b",
+              "sources": [
+                {"url":"https://cdn.example/a.m3u8","player":"m3u8","source":"s-a","window_ms":6000,"segment_ms":2000},
+                {"url":"https://cdn.example/b.m3u8","player":"m3u8","source":"s-b","window_ms":32400,"segment_ms":5400}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val parsed = LiveStreamPayloadParser.available(root)
+        assertEquals(listOf("s-a", "s-b"), parsed.map { it.source })
+        assertEquals(listOf(6_000L, 32_400L), parsed.map { it.windowMs })
+
+        for (recommended in listOf("s-b", "", "   ", JSONObject.NULL)) {
+            val withHint = JSONObject(root.toString()).put("recommended_source", recommended)
+            assertEquals(listOf("s-a", "s-b"), LiveStreamPayloadParser.available(withHint).map { it.source })
+        }
+        assertEquals("s-b", root.optString("recommended_source").takeIf { it.isNotBlank() && it != "null" })
+        assertEquals(null, JSONObject("""{"recommended_source":""}""").optString("recommended_source").takeIf { it.isNotBlank() && it != "null" })
+        assertEquals(null, JSONObject("""{"recommended_source":null}""").optString("recommended_source").takeIf { it.isNotBlank() && it != "null" })
+    }
 }

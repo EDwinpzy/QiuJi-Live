@@ -284,7 +284,7 @@ fun PlayerScreen(nav: NavController, matchIdArg: String) {
         if (ui.sourceResolving && ui.lines.isEmpty()) {
             Text("正在检测可用线路…", color = OtvColors.TextSecondary, modifier = Modifier.align(Alignment.Center))
         }
-        if (ui.playState == EnginePlayState.BUFFERING && ui.fatalMsg == null) {
+        if (ui.playState == EnginePlayState.BUFFERING && ui.fatalMsg == null && ui.sourceResolving) {
             AppleLoading(modifier = Modifier.align(Alignment.Center), size = 56.dp)
         }
         ui.fatalMsg?.let { LivePlaybackFailureHint(it, Modifier.align(Alignment.TopCenter)) }

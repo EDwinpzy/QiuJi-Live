@@ -22,7 +22,7 @@ class LongPlaybackHealthPolicyTest {
         const val HARD_TIMEOUT_MS = 20_000L
         const val COOLDOWN_MIN_MS = 20_000L
         const val COOLDOWN_MAX_MS = 30_000L
-        const val FREEZE_MS = 30_000L
+        const val FREEZE_MS = 10_000L
     }
 
     @Test fun `the shipped thresholds match the spec`() {
@@ -269,5 +269,79 @@ class LongPlaybackHealthPolicyTest {
             LongPlaybackHealthPolicy.Action.DEGRADE_ENGINE,
             frozen,
         )
+    }
+
+    @Test fun `freeze accumulator adds only while position advances and frames stay frozen`() {
+        var freezeMs = 0L
+        repeat(9) {
+            freezeMs = LongPlaybackHealthPolicy.nextFreezeMs(
+                previousMs = freezeMs,
+                positionAdvanced = true,
+                framesUnavailableOrAdvanced = false,
+            )
+            assertFalse("未满 10s 不得判冻结：$freezeMs", LongPlaybackHealthPolicy.isFrozen(true, freezeMs))
+        }
+        freezeMs = LongPlaybackHealthPolicy.nextFreezeMs(
+            previousMs = freezeMs,
+            positionAdvanced = true,
+            framesUnavailableOrAdvanced = false,
+        )
+        assertEquals(Spec.FREEZE_MS, freezeMs)
+        assertTrue(LongPlaybackHealthPolicy.isFrozen(true, freezeMs))
+    }
+
+    @Test fun `freeze accumulator resets when frames advance or clock stops or stats unsupported`() {
+        assertEquals(
+            0L,
+            LongPlaybackHealthPolicy.nextFreezeMs(8_000L, positionAdvanced = true, framesUnavailableOrAdvanced = true),
+        )
+        assertEquals(
+            0L,
+            LongPlaybackHealthPolicy.nextFreezeMs(8_000L, positionAdvanced = false, framesUnavailableOrAdvanced = false),
+        )
+        assertEquals(
+            9_000L,
+            LongPlaybackHealthPolicy.nextFreezeMs(8_000L, positionAdvanced = true, framesUnavailableOrAdvanced = false),
+        )
+    }
+
+    @Test fun `freeze cooldown suppresses immediate re-trigger for sixty seconds`() {
+        val lastFreeze = 100_000L
+        assertTrue(LongPlaybackHealthPolicy.freezeCooldownActive(lastFreeze, lastFreeze))
+        assertTrue(LongPlaybackHealthPolicy.freezeCooldownActive(lastFreeze + 59_999L, lastFreeze))
+        assertFalse(LongPlaybackHealthPolicy.freezeCooldownActive(lastFreeze + 60_000L, lastFreeze))
+        assertFalse(LongPlaybackHealthPolicy.freezeCooldownActive(50_000L, -1L))
+    }
+
+    @Test fun `freeze tracking requires first frame and foreground ready playback`() {
+        fun canTrack(
+            started: Boolean = true,
+            firstFrame: Boolean = true,
+            awaitingPrepare: Boolean = false,
+            fatal: Boolean = false,
+            userPaused: Boolean = false,
+            systemResume: Boolean = false,
+            ready: Boolean = true,
+            playing: Boolean = true,
+        ) = LongPlaybackHealthPolicy.canTrackFreeze(
+            startedThisSession = started,
+            firstFrameRecorded = firstFrame,
+            awaitingPrepare = awaitingPrepare,
+            fatal = fatal,
+            userPaused = userPaused,
+            systemResumeNeeded = systemResume,
+            ready = ready,
+            playing = playing,
+        )
+
+        assertTrue(canTrack())
+        assertFalse(canTrack(started = false))
+        assertFalse(canTrack(firstFrame = false))
+        assertFalse(canTrack(awaitingPrepare = true))
+        assertFalse(canTrack(fatal = true))
+        assertFalse(canTrack(userPaused = true))
+        assertFalse(canTrack(systemResume = true))
+        assertFalse(canTrack(ready = false))
+        assertFalse(canTrack(playing = false))
     }
 }

@@ -33,8 +33,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.withTimeoutOrNull
+import com.qiubo.optimaltv.Graph
 import com.qiubo.optimaltv.lifecycle.DoubleBackDecision
 import com.qiubo.optimaltv.lifecycle.DoubleBackExitPolicy
 import com.qiubo.optimaltv.lifecycle.ExitCoordinator
@@ -43,8 +47,12 @@ import com.qiubo.optimaltv.ui.components.OtvHint
 import com.qiubo.optimaltv.ui.live.LiveScreen
 import com.qiubo.optimaltv.ui.player.PlayerScreen
 import com.qiubo.optimaltv.ui.theme.QiuJiLiveTheme
+import com.qiubo.optimaltv.voice.VoiceMatchNavDecision
 import com.qiubo.optimaltv.voice.VoiceMatchIntents
+import com.qiubo.optimaltv.voice.VoiceMatchNavigationPolicy
 import com.qiubo.optimaltv.voice.VoiceMatchRequestBus
+
+private const val VOICE_MATCH_PRECHECK_TIMEOUT_MS = 6_000L
 
 /** 调试直达播放页通道（v1.8 2026-08-30）：debug 构建 DebugNavReceiver 广播写入 pending，
  *  AppRoot 轮询消费——绕过模拟器丢键/焦点漂移，测试直播链路用。
@@ -300,17 +308,97 @@ class MainActivity : ComponentActivity() {
 private fun AppRoot() {
     val nav = rememberNavController()
 
-    // A voice request may arrive while the player is open. Return to the schedule first so its
-    // loaded match list can resolve and open the requested live picture.
+    // A voice request may arrive while the player is open. Verify the target is live before
+    // leaving the current picture; unresolved requests fall back to schedule confirmation.
     LaunchedEffect(nav) {
+        var inFlight: Job? = null
         VoiceMatchRequestBus.pending.collect { request ->
+            // consume() 自身会把 pending 置为 null：不能因此取消正在收尾的跳转/提示子协程。
             if (request == null) return@collect
-            if (nav.currentDestination?.route == "live") return@collect
-            nav.navigate("live") {
-                popUpTo("live") { inclusive = false }
-                launchSingleTop = true
+            if (nav.currentDestination?.route == "live") {
+                inFlight?.cancel()
+                inFlight = null
+                return@collect
             }
-            com.qiubo.optimaltv.OtvLog.i("voice-match → schedule query=${request.query}")
+            inFlight?.cancel()
+            val requestId = request.id
+            val query = request.query
+            inFlight = launch {
+                val matches = try {
+                    withTimeoutOrNull(VOICE_MATCH_PRECHECK_TIMEOUT_MS) {
+                        // fresh=false 走本地后端 SWR 缓存（不强刷上游），force=true 绕过客户端 30 秒内存缓存，避免漏掉刚开球的比赛。
+                        Graph.live.matches(force = true, fresh = false)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    com.qiubo.optimaltv.OtvLog.w("voice-match 赛程预检异常: ${e.message}")
+                    null
+                }
+                if (VoiceMatchRequestBus.pending.value?.id != requestId) return@launch
+
+                val currentRoute = nav.currentDestination?.route
+                val currentMatchId = if (currentRoute?.startsWith("player/") == true) {
+                    nav.currentBackStackEntry?.arguments?.getString("matchId")
+                        ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                } else {
+                    null
+                }
+                val decision = VoiceMatchNavigationPolicy.decide(
+                    currentMatchId = currentMatchId,
+                    matches = matches,
+                    query = query,
+                    currentRouteIsSchedule = currentRoute == "live",
+                )
+                when (decision) {
+                    VoiceMatchNavDecision.HandledBySchedule -> Unit
+                    is VoiceMatchNavDecision.KeepCurrent -> {
+                        if (VoiceMatchRequestBus.consume(requestId)) {
+                            com.qiubo.optimaltv.OtvLog.i(
+                                "voice-match keep current matchId=${decision.match.matchId} query=$query",
+                            )
+                        }
+                    }
+                    is VoiceMatchNavDecision.OpenLive -> {
+                        if (!VoiceMatchRequestBus.consume(requestId)) return@launch
+                        val targetId = decision.match.matchId
+                        com.qiubo.optimaltv.OtvLog.i(
+                            "voice-match → player ${decision.match.home} vs ${decision.match.away} matchId=$targetId query=$query",
+                        )
+                        runCatching {
+                            // v1.13 防护：player 不直切 player，先退回赛程销毁旧引擎，避免新旧 VM 组合互锁。
+                            if (nav.currentDestination?.route?.startsWith("player/") == true) {
+                                nav.popBackStack("live", inclusive = false)
+                            }
+                            nav.navigate("player/" + java.net.URLEncoder.encode(targetId, "UTF-8")) {
+                                popUpTo("live") { inclusive = false }
+                                launchSingleTop = true
+                            }
+                        }.onFailure {
+                            com.qiubo.optimaltv.OtvLog.w("voice-match 跳转播放失败: ${it.message}")
+                        }
+                    }
+                    is VoiceMatchNavDecision.RejectKeepCurrent -> {
+                        if (VoiceMatchRequestBus.consume(requestId)) {
+                            com.qiubo.optimaltv.OtvLog.i(
+                                "voice-match reject keep playing query=$query: ${decision.message}",
+                            )
+                            android.widget.Toast.makeText(
+                                Graph.appContext,
+                                decision.message,
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                    VoiceMatchNavDecision.FallbackToSchedule -> {
+                        com.qiubo.optimaltv.OtvLog.i("voice-match → schedule fallback query=$query")
+                        nav.navigate("live") {
+                            popUpTo("live") { inclusive = false }
+                            launchSingleTop = true
+                        }
+                    }
+                }
+            }
         }
     }
 

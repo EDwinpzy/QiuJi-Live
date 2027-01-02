@@ -32,6 +32,7 @@ class LiveRepository(
         val sources: List<LiveStreamSource>,
         val complete: Boolean,
         val retryable: Boolean,
+        val recommendedSource: String? = null,
     )
 
 
@@ -479,6 +480,7 @@ class LiveRepository(
             runCatching {
                 currentCoroutineContext().ensureActive()
                 val base = baseUrl()
+                var recommendedSource: String? = null
                 val discovery = LiveSourcePolicy.discover(
                     fetch = { resume ->
                         val path = buildString {
@@ -488,6 +490,10 @@ class LiveRepository(
                         }
                         val o = getLiveSource(base, path, complete = complete)
                         currentCoroutineContext().ensureActive()
+                        val responseRecommended = o.optString("recommended_source").trim()
+                        if (responseRecommended.isNotBlank() && responseRecommended != "null") {
+                            recommendedSource = responseRecommended
+                        }
                         LiveSourcePolicy.Discovery(
                             LiveStreamPayloadParser.available(o),
                             o.optBoolean("retryable"),
@@ -505,10 +511,13 @@ class LiveRepository(
                         name = payload.name,
                         playbackUrl = relayUrl(base, payload.url, payload.referer),
                         referer = payload.referer,
+                        windowMs = payload.windowMs,
+                        segmentMs = payload.segmentMs,
                     )
                     },
                     complete = discovery.complete,
                     retryable = discovery.retryable,
+                    recommendedSource = recommendedSource,
                 )
             }.onFailure {
                 currentCoroutineContext().ensureActive()
@@ -554,6 +563,8 @@ class LiveRepository(
                         name = refreshed.payload.name,
                         playbackUrl = relayUrl(base, refreshed.payload.url, refreshed.payload.referer),
                         referer = refreshed.payload.referer,
+                        windowMs = refreshed.payload.windowMs,
+                        segmentMs = refreshed.payload.segmentMs,
                     ),
                 )
                 LiveStreamRefresh.SourceOffline -> LiveStreamRefreshResult.SourceOffline

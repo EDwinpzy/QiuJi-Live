@@ -74,21 +74,68 @@ class PlaybackTelemetryContractTest {
     }
 
     @Test fun `a session reports the five key durations`() {
-        val session = PlaybackTelemetry.newSession("t-summary")
+        var nowNs = 1_000_000_000L
+        val session = PlaybackTelemetry.newSession("t-summary") { nowNs }
+        nowNs += 120_000_000L
         session.mark(PlaybackTelemetry.Stage.RESOLVE_START)
+        nowNs += 430_000_000L
         session.mark(PlaybackTelemetry.Stage.RESOLVE_FIRST_SOURCE)
+        nowNs += 210_000_000L
         session.mark(PlaybackTelemetry.Stage.PLAYER_PREPARE)
+        nowNs += 350_000_000L
         session.mark(PlaybackTelemetry.Stage.FIRST_FRAME, source = playUrl)
         val summary = session.summary(playUrl)
-        listOf(summary.detailMs, summary.resolveMs, summary.prepareMs,
-            summary.firstFrameMs, summary.totalClickToFrameMs).forEach {
-            assertTrue("已量到的耗时不应为负：$summary", it >= 0L)
-        }
-        assertEquals("total_click_to_frame 与 first_frame 同源", summary.firstFrameMs, summary.totalClickToFrameMs)
+        assertEquals(120L, summary.detailMs)
+        assertEquals(430L, summary.resolveMs)
+        assertEquals(210L, summary.prepareMs)
+        assertEquals(350L, summary.firstFrameMs)
+        assertEquals(1_110L, summary.totalClickToFrameMs)
         assertFalse("结算行不应泄漏地址", summary.format().contains("cdn"))
-        listOf("detail", "resolve", "prepare", "first_frame", "total_click_to_frame").forEach { key ->
-            assertTrue("结算行缺字段 $key：${summary.format()}", summary.format().contains(key))
+        listOf(
+            "detail=120ms",
+            "resolve=430ms",
+            "prepare=210ms",
+            "first_frame=350ms",
+            "total_click_to_frame=1110ms",
+        ).forEach { field ->
+            assertTrue("结算行缺字段 $field：${summary.format()}", summary.format().contains(field))
         }
+    }
+
+    @Test fun `missing prerequisite marks leave only the affected segment unknown`() {
+        var nowNs = 0L
+        val session = PlaybackTelemetry.newSession("t-missing-link") { nowNs }
+        nowNs += 50_000_000L
+        session.mark(PlaybackTelemetry.Stage.RESOLVE_START)
+        nowNs += 80_000_000L
+        session.mark(PlaybackTelemetry.Stage.PLAYER_PREPARE)
+        nowNs += 200_000_000L
+        session.mark(PlaybackTelemetry.Stage.FIRST_FRAME)
+
+        val summary = session.summary()
+        assertEquals(50L, summary.detailMs)
+        assertEquals("缺 RESOLVE_FIRST_SOURCE 时 resolve 段未知", -1L, summary.resolveMs)
+        assertEquals("缺 RESOLVE_FIRST_SOURCE 时 prepare 段未知", -1L, summary.prepareMs)
+        assertEquals("PLAYER_PREPARE 与 FIRST_FRAME 都在，首帧段仍可计算", 200L, summary.firstFrameMs)
+        assertEquals(330L, summary.totalClickToFrameMs)
+    }
+
+    @Test fun `out of order marks never produce negative segment durations`() {
+        var nowNs = 0L
+        val session = PlaybackTelemetry.newSession("t-out-of-order") { nowNs }
+        nowNs += 500_000_000L
+        session.mark(PlaybackTelemetry.Stage.RESOLVE_FIRST_SOURCE)
+        nowNs += 100_000_000L
+        session.mark(PlaybackTelemetry.Stage.RESOLVE_START)
+        nowNs += 100_000_000L
+        session.mark(PlaybackTelemetry.Stage.PLAYER_PREPARE)
+        nowNs -= 50_000_000L
+        session.mark(PlaybackTelemetry.Stage.FIRST_FRAME)
+
+        val summary = session.summary()
+        assertEquals("FIRST_FRAME 早于 RESOLVE_START 时 total 为负应返回 -1", -1L, summary.totalClickToFrameMs)
+        assertEquals("FIRST_FRAME 早于 PLAYER_PREPARE 时首帧段为负应返回 -1", -1L, summary.firstFrameMs)
+        assertEquals("RESOLVE_FIRST_SOURCE 早于 RESOLVE_START 时 resolve 段为负应返回 -1", -1L, summary.resolveMs)
     }
 
     @Test fun `an unmeasured duration is -1 rather than a fabricated estimate`() {

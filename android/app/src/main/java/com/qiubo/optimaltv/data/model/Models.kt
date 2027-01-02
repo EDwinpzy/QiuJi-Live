@@ -20,6 +20,9 @@ data class LiveStreamSource(
     val playbackUrl: String,
     /** Source-specific page referer retained for renewal requests. */
     val referer: String,
+    /** HLS rolling window/segment duration already observed by backend probing; 0 = unknown. */
+    val windowMs: Long = 0L,
+    val segmentMs: Long = 0L,
 )
 
 data class MatchItem(

@@ -77,13 +77,16 @@ object PlaybackTelemetry {
      *
      * 用 [System.nanoTime] 单调时钟；不持有 Context，可安全在任意线程使用。
      */
-    class Session internal constructor(private val id: String) {
-        private val startedAtNanos = System.nanoTime()
+    class Session internal constructor(
+        private val id: String,
+        private val clock: () -> Long = { System.nanoTime() },
+    ) {
+        private val startedAtNanos = clock()
         private val marks = ConcurrentHashMap<String, Long>()
         private val events = mutableListOf<Event>()
 
         /** 从会话开始到现在的毫秒数。 */
-        fun elapsedMs(): Long = (System.nanoTime() - startedAtNanos) / 1_000_000L
+        fun elapsedMs(): Long = (clock() - startedAtNanos) / 1_000_000L
 
         /** 打一个阶段事件。自动带上 elapsed 与 [urlHash]。 */
         fun mark(
@@ -107,26 +110,34 @@ object PlaybackTelemetry {
         /**
          * 结算：一次性吐出这次会话的五个关键耗时。
          *
-         * detail_ms —— 比赛选择到开始获取信号源前的耗时；
-         * resolve_ms —— 解析到拿到可用线路的耗时；
-         * prepare_ms —— 拿到直链到交引擎 prepare 的耗时；
-         * first_frame_ms —— prepare 到首帧渲染的耗时；
+         * detail_ms —— 会话起点（点击）到 RESOLVE_START 的耗时；
+         * resolve_ms —— RESOLVE_START 到 RESOLVE_FIRST_SOURCE 的分段耗时；
+         * prepare_ms —— RESOLVE_FIRST_SOURCE 到 PLAYER_PREPARE 的分段耗时；
+         * first_frame_ms —— PLAYER_PREPARE 到 FIRST_FRAME 的分段耗时；
          * total_click_to_frame_ms —— 从点击到首帧的端到端耗时。
-         * 任何一段没量到就是 -1（未知），不做估算填充。
+         * 任一段缺少必需打点或打点顺序异常（差值为负）时该段为 -1（未知），不做估算填充。
          */
         fun summary(firstFrameSource: String = ""): Summary {
             val first = elapsedOf(Stage.FIRST_FRAME)
             val resolve = elapsedOf(Stage.RESOLVE_FIRST_SOURCE)
+            val resolveStart = elapsedOf(Stage.RESOLVE_START)
             val prepare = elapsedOf(Stage.PLAYER_PREPARE)
             return Summary(
                 sessionId = id,
-                detailMs = marks[Stage.RESOLVE_START.wire] ?: -1L,
-                resolveMs = resolve ?: -1L,
-                prepareMs = prepare ?: -1L,
-                firstFrameMs = first ?: -1L,
-                totalClickToFrameMs = first ?: -1L,
+                detailMs = if (resolveStart != null && resolveStart >= 0L) resolveStart else -1L,
+                resolveMs = segmentMs(resolve, resolveStart),
+                prepareMs = segmentMs(prepare, resolve),
+                firstFrameMs = segmentMs(first, prepare),
+                totalClickToFrameMs = if (
+                    first != null && first >= (resolveStart ?: 0L) && first >= (prepare ?: 0L)
+                ) first else -1L,
                 sourceHash = urlHash(firstFrameSource),
             )
+        }
+
+        private fun segmentMs(endMs: Long?, startMs: Long?): Long {
+            if (endMs == null || startMs == null || endMs < startMs) return -1L
+            return endMs - startMs
         }
 
         fun recorded(): List<Event> = synchronized(events) { events.toList() }
@@ -243,9 +254,13 @@ object PlaybackTelemetry {
         runCatching { OtvLog.i(line) }
     }
 
-    @Volatile private var counter = 0L
+    private val counter = java.util.concurrent.atomic.AtomicLong(0L)
 
     /** 开一次新的播放会话计时。 */
     fun newSession(id: String? = null): Session =
-        Session(id ?: "s${++counter}")
+        Session(id ?: "s${counter.incrementAndGet()}")
+
+    /** 测试可注入单调时钟的会话入口。 */
+    internal fun newSession(id: String? = null, clock: () -> Long): Session =
+        Session(id ?: "s${counter.incrementAndGet()}", clock)
 }

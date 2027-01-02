@@ -131,4 +131,15 @@ class LiveSourcePolicyTest {
     @Test fun fallsBackToFirstAvailableSourceWhenRememberedSourceDisappears() {
         assertEquals("source-a", LiveSourcePolicy.preferred("removed", listOf("source-a", "source-b")))
     }
+
+    @Test fun liveStreamDiscoveryKeepsRecommendedSourceOptionalAndBackwardCompatible() {
+        val lines = listOf(com.qiubo.optimaltv.data.model.LiveStreamSource("a", "A", "https://example.org/a.m3u8", ""))
+        val legacy = LiveRepository.LiveStreamDiscovery(lines, complete = false, retryable = true)
+        assertEquals(null, legacy.recommendedSource)
+        val recommended = legacy.copy(recommendedSource = "b")
+        assertEquals("b", recommended.recommendedSource)
+        assertEquals(lines, recommended.sources)
+        assertFalse(recommended.complete)
+        assertTrue(recommended.retryable)
+    }
 }

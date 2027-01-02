@@ -90,6 +90,8 @@ interface MediaEngine {
      * 引擎不支持时返回 null（libVLC），调用方只记日志、不做冻结判定。
      */
     fun decoderStats(): DecoderStats? = null
+    /** Event-level count of mid-playback READY -> BUFFERING episodes (never misses <1s rebuffers). */
+    fun rebufferCount(): Int = 0
     fun play()
     fun pause()
     fun setSpeed(v: Float)
@@ -135,6 +137,7 @@ class Media3Engine(context: Context) : MediaEngine {
     /** 当前会话是否应持续播放。显式 pause()/release() 会清除，音频焦点丢失不会。 */
     private var playbackIntended = false
     private var audioFocusResumeJob: Job? = null
+    private var lastBehindWindowAtMs = 0L
     private var lastAudioFocusResumeAtMs = 0L
 
     override fun setLiveWindowHintMs(windowMs: Long, segmentMs: Long) {
@@ -204,6 +207,8 @@ class Media3Engine(context: Context) : MediaEngine {
 
     /** 累计 Media3 播放错误事件数；供长测/诊断读取，不依赖瞬时 UI 状态。 */
     fun playbackErrorCount(): Int = playbackErrorCount
+
+    override fun rebufferCount(): Int = rebufferCount
 
     override val renderView: View by lazy {
         val inflationParent = android.widget.FrameLayout(appCtx)
@@ -283,16 +288,22 @@ class Media3Engine(context: Context) : MediaEngine {
             // 且根因（起播 seekTo(0) 落窗口头）不除时会每 15-80s 循环重演
             //（实测 5 分钟 6 次，观感=周期性大卡顿）。
             if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
-                com.qiubo.optimaltv.OtvLog.w("engine 落后直播窗口 → 跳直播边缘就地自愈")
-                _ui.value = _ui.value.copy(state = EnginePlayState.BUFFERING, errorMsg = null)
-                player?.let { p ->
-                    runCatching {
-                        p.seekToDefaultPosition()
-                        p.prepare()
-                        p.playWhenReady = true
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (!LiveWindowExceptionPolicy.shouldRecoverInPlace(lastBehindWindowAtMs, nowMs)) {
+                    com.qiubo.optimaltv.OtvLog.w("engine 30s 内反复落后直播窗口 → 上抛换源，不再原地死循环")
+                    lastBehindWindowAtMs = 0L
+                } else {
+                    lastBehindWindowAtMs = nowMs
+                    com.qiubo.optimaltv.OtvLog.w("engine 落后直播窗口 → 仅 seek 跳直播边缘（不 re-prepare、不清解码器）")
+                    _ui.value = _ui.value.copy(state = EnginePlayState.BUFFERING, errorMsg = null)
+                    player?.let { p ->
+                        runCatching {
+                            p.seekToDefaultPosition()
+                            p.playWhenReady = true
+                        }
                     }
+                    return
                 }
-                return
             }
             com.qiubo.optimaltv.OtvLog.e("engine playerError: ${error.errorCodeName} ${error.message}")
             _ui.value = _ui.value.copy(
